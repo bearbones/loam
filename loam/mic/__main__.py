@@ -3,7 +3,7 @@
     python3 -m loam.mic info FILE... [--json] [--names]
             [--mono-as dual|single]
     python3 -m loam.mic level FILE --to LUFS --out PATH
-            [--mode integrated|short|speaker] [--profile NAME]
+            [--mode integrated|short|active|speaker] [--profile NAME]
             [--peak DB] [--limit] [--bits 16|24|32] [--force]
             [--json] [--names]
 
@@ -309,9 +309,10 @@ def _parser() -> argparse.ArgumentParser:
             help="WAV to write; refused inside the work tree unless "
             "under render/")
     b.add_argument("--mode", default="integrated",
-            choices=("integrated", "short", "speaker"),
+            choices=("integrated", "short", "active", "speaker"),
             help="the ruler: integrated (default; lines and beds over "
-            "3 s), short (effects), speaker (a small-speaker profile)")
+            "3 s), short (effects), active (one short line, its "
+            "silence left out), speaker (a small-speaker profile)")
     b.add_argument("--profile", default="phone_line",
             choices=sorted(loud.PROFILES),
             help="small-speaker measure for --mode speaker "

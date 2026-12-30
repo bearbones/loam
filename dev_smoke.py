@@ -711,7 +711,8 @@ checks.append(("ruler_transcribe", _got == _tune))
 
 # loam.mic, the wing for recorded sound: its modules import, a 16-bit
 # WAV survives a file and back, the loudness meter reads its reference
-# tone and the shared STFT returns what it was given. Every check is
+# tone, the level of a sound does not move with the silence round it,
+# and the shared STFT returns what it was given. Every check is
 # guarded, so a module that is missing or raises is a FAIL line and
 # never a crash. Signals are 1 s or less, at 48 kHz because the wing
 # carries the rate with the signal and must not lean on SR.
@@ -782,6 +783,26 @@ def _mic_block():
             return None
         return f"{one:.2f} LUFS as one channel, {two:.2f} as two"
 
+    def active():
+        # half a second of the reference tone reads its level on
+        # active_loud with or without silence round it (0.09 dB under:
+        # the half frame at each end counts), and the one gain
+        # session_gain gives a set is the distance to its target.
+        if "loud" not in mods:
+            return "loam.mic.loud did not import"
+        x = 10 ** (-23 / 20) * np.sin(
+                2 * np.pi * 997.0 * np.arange(sr // 2) / sr)
+        wide = np.concatenate([np.zeros(sr // 2), x, np.zeros(sr)])
+        a = float(mods["loud"].active_loud(x, sr))
+        b = float(mods["loud"].active_loud(wide, sr))
+        gain, rep = mods["loud"].session_gain([x, wide], sr)
+        if (abs(a + 23.0) <= 0.2 and abs(a - b) <= 1e-6
+                and abs(rep["measured"] - a) <= 0.2
+                and abs(gain + 20.0 + rep["measured"]) <= 1e-9):
+            return None
+        return (f"{a:.3f} LUFS tight, {b:.3f} in silence, set "
+                f"{rep['measured']:.3f}, gain {gain:+.3f}")
+
     def stft_identity():
         from loam.spectral import istft, stft
         x = np.random.default_rng(100).standard_normal(sr // 2)
@@ -792,6 +813,7 @@ def _mic_block():
     guarded("mic_import", imports)
     guarded("mic_wav_round_trip", wav_round_trip)
     guarded("mic_loudness_997", loudness)
+    guarded("mic_active_loud", active)
     guarded("mic_stft_identity", stft_identity)
 
 

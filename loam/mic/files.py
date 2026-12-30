@@ -26,7 +26,8 @@ rate.
   nothing here changes level unless asked.
 - encode() makes mp3 and Ogg Vorbis through a temporary file and
   measures the codec's delay by decoding its own output.
-- phone_channel() makes a clean signal resemble a phone take.
+- phone_channel() makes a clean signal resemble a take recorded on
+  a phone (the capture side, not a phone's speaker).
 - sha12() names a sound by its samples, never by its file name.
 - guard_out() is the path guard every writer in the wing calls: a
   path inside the work tree is refused unless it is a file under
@@ -1066,8 +1067,8 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
         to_sr=None, over: str = "raise") -> dict:
     """Encode to mp3 (libmp3lame) or Ogg Vorbis (libvorbis) with the
     ffmpeg binary. Returns dict(secs, bytes, codec, kbit, sr, delay_s,
-    frames, sha12): like write()'s, a report with no path in it, so
-    it can be logged.
+    frames, sha12, peak_db): like write()'s, a report with no path in
+    it, so it can be logged.
 
     secs     duration of the SOURCE, len(x) / sr: the length a player
              should be told, whatever padding the codec adds.
@@ -1080,6 +1081,19 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
              ffmpeg's decoder, not about every player.
     frames   samples the decoder returns, at `sr`.
     sha12    sha12 of the source samples.
+    peak_db  true peak of the DECODED file in dBTP
+             (loud.true_peak_db of what ffmpeg's decoder returns, at
+             `sr`): the peak a player will reproduce, and the place
+             to hold a delivery file to its ceiling. A lossy coder
+             keeps the spectrum and not the waveform, so a master
+             pressed against a ceiling comes back over it: white
+             noise limited to -1.00 dBTP decodes at +0.58 from mp3
+             at 96 kbit/s, +0.12 at 64 and +0.49 from Vorbis at 80,
+             while a steady tone at -1.00 comes back at -1.44 and
+             -0.82 (tools/test_mic_files.py:
+             test_encode_reports_the_peak_of_its_own_decode). The
+             decode is float and is not clipped, so the figure can
+             pass 0.
     kbit     total bitrate in kbit/s, as the file holds it. None
              picks 96 per channel for mp3 and 80 per channel for
              Vorbis: rates at which the tone-plus-noise control in
@@ -1097,7 +1111,8 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
              to. mp3 holds only 8 to 48 kHz in nine steps and raises
              on anything else.
     over     as in write(): lossy decoding overshoots on its own, so
-             leave headroom rather than relying on "limit".
+             leave headroom rather than relying on "limit", and read
+             peak_db to see how much was needed.
 
     The file is made through a temporary directory, never a pipe: on
     a pipe the mp3 muxer cannot seek back to write the header that
@@ -1149,9 +1164,12 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
     # the first channel carries the timing (a mean can cancel)
     delay = _lag(to_mono(y, "left"), to_mono(dec, "left"),
             max_lag=rate // 4)
+    # imported here because loud imports this module
+    from . import loud
     return dict(secs=len(x) / sr, bytes=size, codec=codec,
             kbit=kbit, sr=rate, delay_s=delay / rate,
-            frames=len(dec), sha12=sha12(x))
+            frames=len(dec), sha12=sha12(x),
+            peak_db=loud.true_peak_db(dec, rate))
 
 
 def _both_ways(sos: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -1169,7 +1187,10 @@ def _both_ways(sos: np.ndarray, y: np.ndarray) -> np.ndarray:
 def phone_channel(x, sr: int, hp_hz=120.0, lp_hz=7200.0,
         aac_kbps=48) -> np.ndarray:
     """Make a clean mono signal resemble a phone take: band-limit it,
-    then send it through an AAC encoder and back. For building test
+    then send it through an AAC encoder and back. This is the
+    capture side, a sound RECORDED by a phone; what a phone's
+    speaker does to a sound played through it is another matter
+    (the small-speaker profiles of loud.py). For building test
     controls, so an analysis is tried on what a phone actually
     delivers. Returns the same rate and the same length, time-aligned
     with the input (the codec's delay is found by cross-correlation

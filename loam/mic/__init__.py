@@ -44,7 +44,8 @@ samples without judging them: `read`, `probe`, `write`, `encode`,
 `resample`, `warp`, `to_mono`, `gain_db`, `condition`,
 `phone_channel`, `sha12`, `guard_out`, `need`, and `MissingBackend`.
 Measures and level moves stay behind their module's name, because
-the name is half of what they say: `loud.integrated`, `loud.limit`,
+the name is half of what they say: `loud.integrated`,
+`loud.active_loud`, `loud.session_gain`, `loud.limit`,
 `loud.normalize`, `rulers.card`, `rulers.info`. All three modules
 are imported with the package:
 

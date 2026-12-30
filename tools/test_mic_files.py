@@ -31,7 +31,7 @@ import numpy as np
 from scipy.signal import butter, firwin, hilbert, resample_poly, sosfiltfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loam.mic import MissingBackend, files
+from loam.mic import MissingBackend, files, loud
 
 MARK = "QZXJ_marker_take_7731"      # stands in for a private file name
 GUID_TAIL = bytes.fromhex("000000001000800000aa00389b71")
@@ -1409,6 +1409,50 @@ def test_encode_mp3_and_vorbis():
                 continue
             raise AssertionError(f"accepted {sorted(kw)}")
         assert not (Path(d) / "bad.mp3").exists(), "a refused encode wrote"
+
+
+def test_encode_reports_the_peak_of_its_own_decode():
+    """`peak_db` is the true peak of the file as a player decodes it.
+    Known answer: a master pressed against -1 dBTP comes back over
+    its ceiling, and a tone at +1.58 dBTP comes back over full scale
+    (nothing clips the decode). Negative control: a steady tone at
+    -1 dBTP does not fail the same check, and the master's own peak
+    shows none of it. Identity: the figure is the one the file reads
+    back at."""
+    _ffmpeg("libmp3lame", "libvorbis")
+    sr = 44100
+    hot = loud.limit(files.gain_db(_noise(sr, 2.0), 14.0), sr, -1.0)
+    k = sr // 20
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(k) / k)
+    tone = np.array(_tone(440.0, sr, 2.0, 10.0 ** (-1.0 / 20.0)))
+    tone[:k] *= ramp
+    tone[-k:] *= ramp[::-1]
+    for x in (hot, tone):
+        assert abs(loud.true_peak_db(x, sr) + 1.0) < 0.001, "the masters"
+    seen = {}
+    with tempfile.TemporaryDirectory() as d:
+        for codec, kbit, ext in (("mp3", 64, "mp3"), ("mp3", None, "mp3"),
+                ("vorbis", None, "ogg")):
+            p = Path(d) / f"a.{ext}"
+            r = files.encode(p, hot, sr, codec=codec, kbit=kbit)
+            assert r["peak_db"] == loud.true_peak_db(*files.read(p)), f"{r}"
+            calm = files.encode(p, tone, sr, codec=codec, kbit=kbit)
+            seen[f"{codec} {r['kbit']}"] = (round(r["peak_db"], 2),
+                    round(calm["peak_db"], 2))
+            # the check: more than 0.5 dB over the master's ceiling
+            assert r["peak_db"] > -0.5, f"{codec}: {r['peak_db']}"
+            assert calm["peak_db"] < -0.5, f"{codec}: {calm['peak_db']}"
+        print(f"  decoded true peak of a -1.00 dBTP master, limited noise "
+                f"and steady tone: {seen}")
+        # the decode is float: a peak over full scale is reported, not
+        # clipped away
+        r = files.encode(Path(d) / "o.mp3", 1.2 * tone / np.abs(tone).max(),
+                sr, over="allow")
+        assert r["peak_db"] > 0.5, f"{r['peak_db']}"
+        # of two channels, the higher
+        pair = np.stack([0.1 * tone, tone], axis=1)
+        r = files.encode(Path(d) / "s.mp3", pair, sr)
+        assert abs(r["peak_db"] - seen["mp3 96"][1]) < 0.5, f"{r['peak_db']}"
 
 
 def _mp3_stream_kbit(blob: bytes) -> int:

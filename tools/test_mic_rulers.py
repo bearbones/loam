@@ -1495,6 +1495,13 @@ def test_cli_level_modes_and_refusals():
         got = loud.small_speaker_loud(y, sr, "phone_line")
         assert abs(got - (want - 2.0)) < 0.05, f"{got} {want}"
         assert json.loads(out)["mode"] == "speaker"
+        # the active ruler: the level of the sound, its silence left out
+        code, out, err = _run("level", src, "--to", "-24", "--mode",
+                "active", "--out", Path(d) / "ac.wav", "--json")
+        assert code == 0, f"{code} {err}"
+        y, _ = files.read(Path(d) / "ac.wav")
+        assert abs(loud.active_loud(y, sr) + 24.0) < 0.05, f"{out}"
+        assert json.loads(out)["mode"] == "active"
         # a mono take is one speaker or two: the same target is reached
         # with gains 3.01 dB apart, and each file reads right its way
         gains = {}
