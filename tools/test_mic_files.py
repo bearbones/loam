@@ -1418,7 +1418,7 @@ def test_encode_reports_the_peak_of_its_own_decode():
     (nothing clips the decode). Negative control: a steady tone at
     -1 dBTP does not fail the same check, and the master's own peak
     shows none of it. Identity: the figure is the one the file reads
-    back at."""
+    back at, at the file's rate where `to_sr` made that another."""
     _ffmpeg("libmp3lame", "libvorbis")
     sr = 44100
     hot = loud.limit(files.gain_db(_noise(sr, 2.0), 14.0), sr, -1.0)
@@ -1453,6 +1453,14 @@ def test_encode_reports_the_peak_of_its_own_decode():
         pair = np.stack([0.1 * tone, tone], axis=1)
         r = files.encode(Path(d) / "s.mp3", pair, sr)
         assert abs(r["peak_db"] - seen["mp3 96"][1]) < 0.5, f"{r['peak_db']}"
+        # with to_sr the figure is read at the file's rate; the same
+        # decode read at the source's rate is another figure
+        p = Path(d) / "h.mp3"
+        r = files.encode(p, hot, sr, to_sr=22050)
+        dec, rate = files.read(p)
+        assert rate == r["sr"] == 22050
+        assert r["peak_db"] == loud.true_peak_db(dec, rate), f"{r}"
+        assert abs(loud.true_peak_db(dec, sr) - r["peak_db"]) > 0.01
 
 
 def _mp3_stream_kbit(blob: bytes) -> int:
