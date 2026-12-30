@@ -42,7 +42,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import butter, lfilter, sosfilt, sosfiltfilt
+from scipy.signal import butter, freqz, sosfilt, sosfiltfilt, sosfreqz
 from scipy.stats import binom, multivariate_normal, norm
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +50,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import audition  # noqa: E402
 
-from loam.mic import MissingBackend, files, loud  # noqa: E402
+from loam.mic import MissingBackend, files, loud, phone  # noqa: E402
 
 MARK = "QZXJ_marker_take_7731"      # stands in for a private file name
 SR = 24000
@@ -421,8 +421,9 @@ def test_build_writes_a_page_its_media_and_a_key():
         meta = files.probe(p)
         assert (m["type"], meta["codec"], meta["sr"]) == ("audio/wav",
                 "pcm_s16le", rate[e["src"]]), f"{meta}"
-    assert data["phone"] == dict(hp_hz=887.0, hp_q=0.46, lp_hz=6145.0,
-            lp_q=0.89, gain_db=1.9), f"{data['phone']}"
+    # the switch's numbers are the library's, written once
+    assert audition.PHONE_TOGGLE is phone.BIQUADS
+    assert data["phone"] == phone.BIQUADS, f"{data['phone']}"
     assert set(data) == {"format", "page", "mode", "question", "answers",
             "phone", "trials", "media"}, f"{set(data)}"
 
@@ -1154,66 +1155,105 @@ def test_the_pages_script_writes_what_exported_writes():
 
 def test_the_phone_switch_is_two_biquads_and_a_gain():
     """On a stand-in audio context: off is the sound as it is; on is
-    a high-pass at 887 Hz and a low-pass at 6145 Hz in series and
-    +1.9 dB. A Web Audio high-pass or low-pass takes its Q in
-    decibels: 0.46 is -6.74 dB and 0.89 is -1.01 dB, and a script
-    that hands the numbers over as they are is the control."""
+    phone.BIQUADS, a high-pass at 1000 Hz and a low-pass at 8000 Hz
+    in series and +4.1 dB. A Web Audio high-pass or low-pass takes
+    its Q in decibels: 0.41 is -7.74 dB and 0.52 is -5.68 dB, and a
+    script that hands the numbers over as they are is the control."""
     out, _, data, _ = _built("rank")
+    cut = phone.BIQUADS
     got = _node(out, data, [])
     assert got["off"] == [1, 0] == got["back"], f"{got['off']}"
-    assert got["on"][0] == 0 and abs(got["on"][1] - 10 ** (1.9 / 20)) < 1e-12
+    assert cut["gain_db"] == 4.1 and got["on"][0] == 0 and abs(
+        got["on"][1] - 10 ** (4.1 / 20)) < 1e-12, f"{got['on']}"
     assert got["chain"], "not input -> high-pass -> low-pass -> out"
-    for name, kind, hz, q in (("hp", "highpass", 887.0, 0.46),
-            ("lp", "lowpass", 6145.0, 0.89)):
-        assert got[name][:2] == [kind, hz], f"{got[name]}"
-        assert abs(got[name][2] - 20.0 * math.log10(q)) < 1e-9, f"{got[name]}"
+    for name, kind, q_db in (("hp", "highpass", -7.744),
+            ("lp", "lowpass", -5.680)):
+        assert got[name][:2] == [kind, cut[f"{name}_hz"]], f"{got[name]}"
+        assert abs(got[name][2] - 20.0 * math.log10(cut[f"{name}_q"])) < 1e-9
+        assert abs(got[name][2] - q_db) < 0.001, f"{got[name]}"
     plain = _node(out, data, [], lambda s: s.replace(
         "20 * Math.log(p.hp_q) / Math.LN10", "p.hp_q"))
-    assert plain["hp"][2] == 0.46 != got["hp"][2], "the ruler cannot fail"
+    assert plain["hp"][2] == cut["hp_q"] != got["hp"][2], "the ruler cannot fail"
     _note("Q handed to the two filters", f"{got['hp'][2]:.3f}, "
-            f"{got['lp'][2]:.3f} dB", "-6.745, -1.012")
+            f"{got['lp'][2]:.3f} dB", "-7.744, -5.680")
 
 
-# the switch's response as Chrome 158's own two filters gave it
-# (getFrequencyResponse, plus the gain), read by hand: Hz, dB
-CHROME = ((100, -36.184), (300, -18.162), (887, -4.786), (2000, 0.219),
-        (6145, 0.671), (10000, -7.800))
+# The switch as Chrome 158.0.8127.88 ran it (headless, x86-64 Linux):
+# the page's own wire() on an OfflineAudioContext at each rate, the
+# switch on, one second of a unit impulse rendered and read at each
+# frequency by a Fourier sum. Rate: ((Hz, dB), ...), read by hand.
+# getFrequencyResponse on the two filters, with the gain added, gave
+# the same figures within 0.001 dB.
+CHROME = {
+    44100: ((100, -36.097), (300, -18.193), (1000, -3.735), (2000, 0.642),
+        (4000, 1.717), (8000, -1.788), (10000, -4.699), (16000, -17.771)),
+    48000: ((100, -36.094), (300, -18.190), (1000, -3.739), (2000, 0.625),
+        (4000, 1.667), (8000, -1.796), (10000, -4.548), (16000, -15.805))}
+# five numbers fitted to analogue prototypes of the same two filters
+# (see phone.BIQUADS): run as biquads they are another response
+ANALOGUE = dict(hp_hz=887.0, hp_q=0.46, lp_hz=6145.0, lp_q=0.89,
+        gain_db=1.9)
 
 
-def _phone(x, sr: int):
-    """The Phone speaker switch in Python: the high-pass and the
-    low-pass as Web Audio defines them (the Audio EQ Cookbook's, Q
-    as a linear quality factor) and the gain."""
-    cut = audition.PHONE_TOGGLE
+def _switch_db(hz, sr: int, cut: dict) -> np.ndarray:
+    """A high-pass, a low-pass and a gain as the page asks a browser
+    for them, in dB at hz: the coefficients of the Web Audio
+    specification, where the Q of these two filter types is in
+    decibels and alpha = sin(w0) / (2 * 10^(Q / 20)), fed the Q the
+    page's script hands over. A second way to the response, written
+    from the specification, for any five constants."""
+    out = np.full(len(hz), float(cut["gain_db"]))
     for kind in ("hp", "lp"):
         w = 2.0 * math.pi * cut[f"{kind}_hz"] / sr
-        c, a = math.cos(w), math.sin(w) / (2.0 * cut[f"{kind}_q"])
+        q_db = 20.0 * math.log(cut[f"{kind}_q"]) / math.log(10.0)
+        c, a = math.cos(w), math.sin(w) / (2.0 * 10.0 ** (q_db / 20.0))
         b = np.array([1.0, -2.0, 1.0]) * (1.0 + c) / 2.0 if kind == "hp" \
             else np.array([1.0, 2.0, 1.0]) * (1.0 - c) / 2.0
-        x = lfilter(b / (1.0 + a), [1.0, -2.0 * c / (1.0 + a),
-            (1.0 - a) / (1.0 + a)], x, axis=0)
-    return x * 10.0 ** (cut["gain_db"] / 20.0)
+        _, h = freqz(b, [1.0 + a, -2.0 * c, 1.0 - a], worN=hz, fs=sr)
+        out = out + 20.0 * np.log10(np.abs(h))
+    return out
+
+
+def _phone(x, sr: int, rate: int):
+    """The Phone speaker switch in Python: the sound taken to the
+    rate of the audio output, as a browser decodes it, and through
+    phone.biquads() there, the library's own sections."""
+    return sosfilt(phone.biquads(rate), files.resample(x, sr, rate), axis=0)
 
 
 def test_the_phone_switch_moves_the_match():
-    """The gains are set without the switch. Known answer: the model
-    of the switch has the response read from a browser's filters.
-    Through it, a take, the same take low-passed at 3.4 kHz and a
-    higher voice, matched within 0.02 LU, read 0.8 LU apart, more
-    than the tolerance, and every sound reads 6 to 7 LU lower: the
-    switch's gain does not hold the level. Negative: without the
+    """The switch is the library's filter, and the gains are set
+    without it. Known answer: the response a browser gave the page's
+    filters (CHROME) is that of phone.biquads() at 44.1 and at
+    48 kHz, and of the specification's formulas fed the page's
+    constants. Negative: the same formulas fed a fit to analogue
+    prototypes are 6.5 dB or more from the browser at 16 kHz.
+    Through the switch, a take, the same take low-passed at 3.4 kHz
+    and a higher voice, matched within 0.02 LU, read 0.8 LU apart,
+    more than the tolerance, and every sound reads 6 to 7 LU lower:
+    the switch's gain does not hold the level. Negative: without the
     switch the same check finds them together. Identity: five takes
     of one voice stay within 0.3 LU through it."""
-    click = np.zeros(48000)
-    click[0] = 1.0
-    resp = 20.0 * np.log10(np.abs(np.fft.rfft(_phone(click, 48000))))
-    off = max(abs(resp[hz] - db) for hz, db in CHROME)
-    assert off < 0.002, f"{[round(float(resp[hz]), 3) for hz, _ in CHROME]}"
+    off, spec, wrong = {}, {}, {}
+    for sr, read in CHROME.items():
+        hz = np.array([h for h, _ in read], dtype=float)
+        db = np.array([d for _, d in read])
+        assert {100, 300, 1000, 2000, 8000, 10000, 16000} <= set(hz)
+        _, h = sosfreqz(phone.biquads(sr), worN=hz, fs=sr)
+        off[sr] = float(np.abs(20.0 * np.log10(np.abs(h)) - db).max())
+        spec[sr] = float(np.abs(_switch_db(hz, sr, audition.PHONE_TOGGLE)
+            - db).max())
+        miss = np.abs(_switch_db(hz, sr, ANALOGUE) - db)
+        wrong[sr] = (float(miss.max()), float(hz[miss.argmax()]))
+    assert max(off.values()) < 0.002, f"{off}"
+    assert max(spec.values()) < 0.002, f"{spec}"
+    assert all(w > 6.0 and at == 16000.0 for w, at in wrong.values()), \
+        f"the ruler cannot fail: {wrong}"
     take = np.asarray(_voice(1))
     dull = sosfilt(butter(4, 3400.0, fs=SR, output="sos"), take)
     sets = {"treated": [take, dull, np.asarray(_voice(1, SR, 1.6, 200.0))],
             "takes": [np.asarray(_voice(s)) for s in range(1, 6)]}
-    spread, drop = {}, []
+    dry, wet, drop = {}, {}, []
     for name, xs in sets.items():
         out = _tmp() / "out"
         got = audition.build(dict(_manifest(n=2), items=[dict(
@@ -1222,22 +1262,33 @@ def test_the_phone_switch_moves_the_match():
         ids = {e["src"]: e["id"] for e in got["items"]}
         heard = [files.read(out / "page" / "media" / f"{ids[files.sha12(x)]}"
             ".wav") for x in xs]
-        dry = [loud.short_loud(y, sr) for y, sr in heard]
-        wet = [loud.short_loud(_phone(y, sr), sr) for y, sr in heard]
-        spread[name] = (max(dry) - min(dry), max(wet) - min(wet))
-        drop += [w - d for w, d in zip(wet, dry, strict=True)]
-    assert spread["treated"][0] < 0.02 and spread["takes"][0] < 0.02
-    assert 0.6 < spread["treated"][1] < 1.0, f"{spread}"
-    assert spread["treated"][1] > audition.MATCH["tol_lu"] > spread[
-            "takes"][1] and spread["takes"][1] < 0.3, f"{spread}"
-    assert -7.5 < min(drop) and max(drop) < -6.0, f"{drop}"
-    _note("model against the browser's response, worst of six",
-            f"{off:.4f} dB", "< 0.002")
-    _note("apart with the switch on: treated set, five takes",
-            f"{spread['treated'][1]:.2f}, {spread['takes'][1]:.2f} LU",
-            "0.79, 0.21; 0.001 with it off")
+        was = [loud.short_loud(y, sr) for y, sr in heard]
+        dry[name] = max(was) - min(was)
+        for rate in CHROME:
+            now = [loud.short_loud(_phone(y, sr, rate), rate)
+                for y, sr in heard]
+            wet[name, rate] = max(now) - min(now)
+            drop += [w - d for w, d in zip(now, was, strict=True)]
+    assert dry["treated"] < 0.02 and dry["takes"] < 0.02, f"{dry}"
+    for rate in CHROME:
+        treated, takes = wet["treated", rate], wet["takes", rate]
+        assert 0.6 < treated < 1.0, f"{wet}"
+        assert treated > audition.MATCH["tol_lu"] > takes, f"{wet}"
+        assert takes < 0.3, f"{wet}"
+    assert -7.3 < min(drop) and max(drop) < -5.5, f"{drop}"
+    _note("the browser against phone.biquads(), worst of eight, at "
+            "44.1 and 48 kHz", f"{off[44100]:.4f}, {off[48000]:.4f} dB",
+            "< 0.002")
+    _note("the analogue fit against the browser, at 16 kHz",
+            f"{wrong[44100][0]:.2f}, {wrong[48000][0]:.2f} dB",
+            "6.88, 6.52")
+    _note("apart with the switch on at 44.1 and 48 kHz: treated set, "
+            "five takes", f"{wet['treated', 44100]:.2f} and "
+            f"{wet['treated', 48000]:.2f}, {wet['takes', 44100]:.2f} and "
+            f"{wet['takes', 48000]:.2f} LU",
+            "0.79 and 0.78, 0.21 and 0.20; 0.001 with it off")
     _note("each sound with the switch on", f"{min(drop):+.2f} to "
-            f"{max(drop):+.2f} LU", "-6.9 to -6.1")
+            f"{max(drop):+.2f} LU", "-6.8 to -6.0")
 
 
 _DOM = r"""
@@ -1548,7 +1599,7 @@ def test_cli_builds_and_joins_and_names_no_directory():
 
 def test_audition_imports_only_what_a_tool_may():
     """numpy, scipy, the standard library, and of loam only
-    loam.mic.files and loam.mic.loud."""
+    loam.mic.files, loam.mic.loud and loam.mic.phone."""
     tree = ast.parse((ROOT / "tools" / "audition.py").read_text())
     seen, ours = set(), set()
     for node in ast.walk(tree):
@@ -1559,7 +1610,8 @@ def test_audition_imports_only_what_a_tool_may():
             if node.module.startswith("loam"):
                 ours |= {f"{node.module}.{a.name}" for a in node.names}
     assert seen <= ALLOWED, f"{seen - ALLOWED}"
-    assert ours == {"loam.mic.files", "loam.mic.loud"}, f"{ours}"
+    assert ours == {"loam.mic.files", "loam.mic.loud",
+            "loam.mic.phone"}, f"{ours}"
 
 
 # ---------------------------------------------------------------- runner

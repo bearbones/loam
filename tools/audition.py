@@ -60,7 +60,7 @@ from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, fftconvolve, sosfiltfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loam.mic import files, loud  # noqa: E402
+from loam.mic import files, loud, phone  # noqa: E402
 
 FORMAT = "audition/1"               # the manifest
 KEY_FORMAT = "audition-key/1"
@@ -92,11 +92,13 @@ CORR_DRIFT = 0.005      # how far that lag may move, per unit of time passed
 CORR_ENV_S = 0.01       # the envelopes that say where to look: their step
 CORR_NEAR_S = 0.03      # and how far from their best fit a block may lie
 
-# The phone-speaker switch of the page: a second-order high-pass and
-# low-pass (corner in Hz, Q as a linear quality factor) and a gain.
-# The one place these are written; the page reads them from its data.
-PHONE_TOGGLE = dict(hp_hz=887.0, hp_q=0.46, lp_hz=6145.0, lp_q=0.89,
-        gain_db=1.9)
+# The phone-speaker switch of the page: phone.BIQUADS, the typical
+# phone curve as a second-order high-pass and low-pass (corner in Hz,
+# Q as a linear quality factor) and a gain, fitted as the digital
+# filters a browser runs at 44.1 and 48 kHz. The numbers are written
+# in loam.mic.phone and nowhere else; the page reads them from its
+# data and runs them at the rate of the listener's audio output.
+PHONE_TOGGLE = phone.BIQUADS
 
 PAGE_DIR, MEDIA_DIR, PAGE_NAME, KEY_NAME = ("page", "media", "index.html",
         "key.json")

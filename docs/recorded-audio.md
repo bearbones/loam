@@ -491,7 +491,9 @@ too much. The filters are the Audio EQ Cookbook's, which a Web Audio
 `BiquadFilterNode` computes; that node takes the Q of a low-pass or a
 high-pass in decibels, 20 log10 of the figure here. The constants are a
 least-squares fit, in dB over the 23 bands, of the two filters as they run
-at 44.1 and at 48 kHz.
+at 44.1 and at 48 kHz. The Phone speaker switch of `tools/audition.py`
+runs them; Chrome 158 gave them the response of `biquads()` within
+0.0011 dB (see The page under Listening tests).
 
 ### What a phone takes
 
@@ -1387,8 +1389,9 @@ a mix.
 A ruler measures a sound; how it sounds is a listener's verdict.
 `tools/audition.py` builds a blind listening page from a manifest and reads
 back the verdicts the page hands out. It is a tool, not part of the package:
-it imports `loam.mic.files`, `loam.mic.loud`, numpy, scipy and the standard
-library (measured: `test_audition_imports_only_what_a_tool_may`).
+it imports `loam.mic.files`, `loam.mic.loud`, `loam.mic.phone`, numpy, scipy
+and the standard library (measured:
+`test_audition_imports_only_what_a_tool_may`).
 
     python3 tools/audition.py build MANIFEST --out DIR [--pool DIR]
             [--seed N] [--codec mp3|vorbis]
@@ -1634,12 +1637,31 @@ of the Phone speaker switch when the answer was given. The file holds ids
 only: no hash, no name, no time and nothing about the browser.
 
 The Phone speaker switch routes playback through two Web Audio biquad
-filters in series and a gain: a second-order high-pass at 887 Hz with Q
-0.46, a second-order low-pass at 6145 Hz with Q 0.89, and +1.9 dB. The
-constants are `PHONE_TOGGLE` in `tools/audition.py` and travel in the
-page's data. Web Audio takes the Q of these two filter types in decibels,
-so the script hands over -6.745 dB and -1.012 dB (measured:
-`test_the_phone_switch_is_two_biquads_and_a_gain`). The switch models a
+filters in series and a gain: a second-order high-pass at 1000 Hz with Q
+0.41, a second-order low-pass at 8000 Hz with Q 0.52, and +4.1 dB. The
+constants are `phone.BIQUADS`, the `typical` phone curve fitted as digital
+filters at 44.1 and 48 kHz (see A phone's own speaker); `PHONE_TOGGLE` in
+`tools/audition.py` is that object, and the numbers travel in the page's
+data. Web Audio computes these two filter types with the Audio EQ
+Cookbook's coefficients and takes their Q in decibels, with
+alpha = sin(w0) / (2 * 10^(Q / 20)), so the script hands over
+20 log10 of each Q, -7.744 dB and -5.680 dB, and the browser's filters are
+the sections `phone.biquads()` returns; the gain follows the two filters
+where `biquads()` has it in the first (measured:
+`test_the_phone_switch_is_two_biquads_and_a_gain`). Read in Chrome 158
+from the page's own filter chain on an `OfflineAudioContext`, the response
+is that of `phone.biquads()` within 0.0011 dB at eight frequencies from
+100 Hz to 16 kHz, at 44.1 and at 48 kHz (measured:
+`test_the_phone_switch_moves_the_match`, which holds the browser's figures
+as constants):
+
+| Rate | 100 Hz | 300 Hz | 1 kHz | 2 kHz | 4 kHz | 8 kHz | 10 kHz | 16 kHz |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 44.1 kHz | -36.097 | -18.193 | -3.735 | 0.642 | 1.717 | -1.788 | -4.699 | -17.771 |
+| 48 kHz | -36.094 | -18.190 | -3.739 | 0.625 | 1.667 | -1.796 | -4.548 | -15.805 |
+
+The filters run at the rate of the listener's audio output, to which the
+browser converts each sound as it decodes it. The switch models a
 frequency response and nothing else: no distortion, no limiter, no level
 ceiling.
 
@@ -1685,8 +1707,8 @@ Controls:
 | Page and key | Every media file holds its source at the gain the key states, to the 16-bit step | Another seed gives another page and another key; verdicts from another page are refused by `join` | The same manifest and seed give the same bytes; build, export and join return the hashes that went in (`test_build_is_deterministic_and_carries_no_name`, `test_build_export_join_gives_back_the_hashes`) |
 | The page's script | Its verdict object equals `exported` for six sittings in each mode | A script with one expression changed does not | A page nobody touched exports every answer as `null` (`test_the_pages_script_writes_what_exported_writes`) |
 | The page's controls | A sound asked for three times before it has decoded plays once; an answer and a move keep the focus; Keep order records the order shown; leaving is held up while an answer is unsaved | The script without its guard starts two sounds; without the refocus a move drops the focus; without the unsaved mark leaving is not held up | A page whose sounds were only played exports `null`, and after Save verdicts it may be left (`test_the_page_on_a_stand_in_document`) |
-| Phone speaker switch | Q of -6.745 dB and -1.012 dB handed to the two filters, gain 10^(1.9/20), high-pass into low-pass into the output | A script that hands Q over as a plain number gives 0.46, not -6.745 | Off is gain 1 on the direct path and 0 on the filtered one, before and after a round trip (`test_the_phone_switch_is_two_biquads_and_a_gain`) |
-| The match through the switch | A model of the switch in Python has the response read from Chrome 158's two filters at six frequencies, within 0.001 dB; through it a take, the same take low-passed at 3.4 kHz and a higher voice read 0.79 LU apart | The same three without the switch read 0.001 LU apart | Five takes of one voice stay within 0.21 LU through it (`test_the_phone_switch_moves_the_match`) |
+| Phone speaker switch | The page's constants are `phone.BIQUADS`; Q of -7.744 dB and -5.680 dB handed to the two filters, gain 10^(4.1/20), high-pass into low-pass into the output | A script that hands Q over as a plain number gives 0.41, not -7.744 | Off is gain 1 on the direct path and 0 on the filtered one, before and after a round trip (`test_the_phone_switch_is_two_biquads_and_a_gain`) |
+| The match through the switch | `phone.biquads()` has the response read from Chrome 158's rendering of the page's filter chain at eight frequencies, within 0.0011 dB at 44.1 kHz and 0.0004 dB at 48 kHz, and so have the Web Audio specification's formulas fed the page's constants; through it at 48 kHz a take, the same take low-passed at 3.4 kHz and a higher voice read 0.78 LU apart | The specification's formulas fed the fit to analogue prototypes (887 Hz, 6145 Hz, +1.9 dB) are 6.88 dB from the browser at 16 kHz at 44.1 kHz and 6.52 dB at 48 kHz; the same three sounds without the switch read 0.001 LU apart | Five takes of one voice stay within 0.20 LU through it (`test_the_phone_switch_moves_the_match`) |
 
 What the statistics do not show:
 
@@ -1713,16 +1735,16 @@ What the statistics do not show:
 - **Loudness matching is by one ruler, without the switch.** Two sounds
   matched on a K-weighted reading can still differ in loudness to the ear.
   The gains are set on the sounds as they are; the Phone speaker switch
-  then takes down everything below its 887 Hz corner, by a different
-  amount for each sound. On a model of the switch, sounds matched within
-  0.001 LU read 0.79 LU apart through it when they differ in spectrum (a
-  take, the same take low-passed at 3.4 kHz, a higher voice), more than
-  the 0.5 LU tolerance, and 0.21 LU apart when they are five takes of one
-  voice; each read 6.1 to 6.9 LU lower than without it, so the switch's
-  +1.9 dB does not hold the level (measured:
-  `test_the_phone_switch_moves_the_match`). A row of `join` with `phone`
-  true was heard through the switch: the gain and the readings beside it
-  describe the sound before the switch.
+  then takes down everything below its 1000 Hz corner, by a different
+  amount for each sound. Through `phone.biquads()` at 48 kHz, sounds
+  matched within 0.001 LU read 0.78 LU apart when they differ in spectrum
+  (a take, the same take low-passed at 3.4 kHz, a higher voice), more
+  than the 0.5 LU tolerance, and 0.20 LU apart when they are five takes
+  of one voice (0.79 and 0.21 LU at 44.1 kHz); each read 6.0 to 6.8 LU
+  lower than without it, so the switch's +4.1 dB does not hold the level
+  (measured: `test_the_phone_switch_moves_the_match`). A row of `join`
+  with `phone` true was heard through the switch: the gain and the
+  readings beside it describe the sound before the switch.
 
 ### Limits of the tool
 
@@ -1731,7 +1753,8 @@ What the statistics do not show:
   of the embedded sounds, the filter nodes, the download and touch
   behaviour are checked by hand only: in headless Chrome 158 from a
   `file://` address the three modes ran, every embedded WAV decoded, with
-  the switch off the rendered output equalled the decoded sound, a button
+  the switch off the rendered output equalled the decoded sound, with it
+  on the response was the one tabled under The page, a button
   tapped three times with its decode held back 250 ms started one sound,
   the focus stayed on a button pressed from the keyboard, and a reload
   with unsaved answers raised the browser's leave prompt; headless Firefox
@@ -1746,8 +1769,13 @@ What the statistics do not show:
   to reload on a pull down (`overscroll-behavior`); no phone browser has
   run it (unpinned).
 - With the Phone speaker switch on, the output is not peak-checked: the
-  filters and the +1.9 dB can exceed full scale on a sound that was
+  filters and the +4.1 dB can exceed full scale on a sound that was
   matched close to the ceiling.
+- The switch's filters run at the rate of the listener's audio output,
+  whatever it is. Its constants are fitted at 44.1 and 48 kHz and the
+  browser's response was read at those two rates; at 96 kHz the worst
+  band is 6.4 dB from the `typical` curve (see `BIQUADS` under A phone's
+  own speaker), and the page does not ask for a rate.
 - The page holds its media as base64, four thirds of their size (closed
   form), and decodes a sound on its first play.
 - The text check knows paths, extensions, hashes and the names of pool
