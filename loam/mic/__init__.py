@@ -46,10 +46,12 @@ samples without judging them: `read`, `probe`, `write`, `encode`,
 Measures and level moves stay behind their module's name, because
 the name is half of what they say: `loud.integrated`,
 `loud.active_loud`, `loud.session_gain`, `loud.limit`,
-`loud.normalize`, `rulers.card`, `rulers.info`. All three modules
-are imported with the package:
+`loud.normalize`, `rulers.card`, `rulers.info`, and for a sound as a
+phone's own speaker plays it `phone.speaker`, `phone.loss`,
+`phone.virtual_bass`. All four modules are imported with the
+package:
 
-    from loam.mic import read, write, loud, rulers
+    from loam.mic import read, write, loud, phone, rulers
 
 `python3 -m loam.mic info FILE...` and `level FILE --to LUFS --out
 PATH` are the same things from a shell. docs/recorded-audio.md is
@@ -65,7 +67,7 @@ class MissingBackend(RuntimeError):
 
 # MissingBackend is defined above these imports because files.py
 # imports it from here.
-from . import files, loud, rulers  # noqa: E402
+from . import files, loud, phone, rulers  # noqa: E402
 from .files import (  # noqa: E402
     condition,
     encode,
@@ -91,6 +93,7 @@ __all__ = [
     "guard_out",
     "loud",
     "need",
+    "phone",
     "phone_channel",
     "probe",
     "read",
