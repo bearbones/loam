@@ -46,8 +46,15 @@ a real phone does.
 from functools import lru_cache
 
 import numpy as np
-from scipy.fft import irfft, rfft, rfftfreq
-from scipy.signal import butter, firwin, oaconvolve, sosfilt, sosfreqz
+from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+from scipy.signal import (
+    butter,
+    firwin,
+    hilbert,
+    oaconvolve,
+    sosfilt,
+    sosfreqz,
+)
 
 from . import files, loud
 
@@ -82,23 +89,28 @@ VB_HALF = 4.0       # virtual_bass: half-length of the split filter, and
 VB_BETA = 8.0       # ... the Kaiser window of the split: 80 dB down from
 #                     1.4 fc up (test_virtual_bass_identities)
 VB_ORDER = 4        # ... order of the band-pass prototype: 24 dB/octave
+VB_SINE = (512, 256)    # ... what tanh keeps of a sine: amplitudes it is
+#                         tabulated at, points of the half cycle it is read on
 
 _rate = files._rate     # one rate check for the wing
+_NAN = float("nan")     # one object for every band not measured, so that
+#                         two such curves are one key to the filter cache
 
 
 # ----------------------------------------------------------------- curves
 
 def _curve(curve) -> tuple:
     """A curve as (gains with NaN where a band was not measured,
-    slope below, slope above): hashable, so a filter is designed
-    once."""
+    slope below, slope above): hashable, and the same key each time
+    the same curve is given, None and NaN included, so a filter is
+    designed once (measured: test_fir_reproduces_the_table)."""
     if isinstance(curve, str):
         if curve not in CURVES:
             raise ValueError(f"unknown curve {curve!r}; one of "
                     f"{sorted(CURVES)} or a dict in their form")
         curve = CURVES[curve]
     try:
-        db = tuple(float("nan") if v is None else float(v)
+        db = tuple(_NAN if v is None or v != v else float(v)
                 for v in curve["db"])
         below, above = float(curve["below"]), float(curve["above"])
     except (KeyError, TypeError, ValueError):
@@ -109,6 +121,10 @@ def _curve(curve) -> tuple:
                 "each band of BANDS_HZ, and at least one is a number")
     if not (np.isfinite(below) and np.isfinite(above)):
         raise ValueError("the slopes below and above must be numbers")
+    if below < 0.0:
+        raise ValueError(f"the slope below, {below:g} dB per octave, is "
+                "negative: a curve that rises without end toward 0 Hz is "
+                "not a filter")
     return db, below, above
 
 
@@ -136,11 +152,12 @@ def curve_db(hz, curve="typical"):
     on a log-frequency axis; the centres are the nominal ones (125,
     160, 315), as the tables are printed. Below the first band the
     curve falls by `below` dB per octave and above the last by
-    `above`, so 0 Hz reads -inf unless `below` is 0. A band whose
-    gain is None or NaN was not measured: the line runs between its
-    neighbours, and the slopes start from the outermost bands that
-    were. A curve of 23 zeros with both slopes 0 is flat everywhere
-    (measured: test_curves_are_the_tables)."""
+    `above`, so 0 Hz reads -inf unless `below` is 0; a negative
+    `below`, a curve that rises without end toward 0 Hz, is refused.
+    A band whose gain is None or NaN was not measured: the line runs
+    between its neighbours, and the slopes start from the outermost
+    bands that were. A curve of 23 zeros with both slopes 0 is flat
+    everywhere (measured: test_curves_are_the_tables)."""
     f = np.asarray(hz, dtype=np.float64)
     if np.any(f < 0.0) or not np.all(np.isfinite(f)):
         raise ValueError("frequencies must be finite and not negative")
@@ -170,8 +187,12 @@ def fir(sr: int, curve="typical", taps: int = FIR_TAPS) -> np.ndarray:
     on a grid of FIR_GRID * taps points is transformed, its negative
     times folded onto the positive ones, and transformed back, which
     is the one causal filter with that magnitude; the result is cut
-    at `taps`. The curve is held above FIR_FLOOR_DB (-150 dB), which
-    only 0 Hz and the bins beside it are under.
+    at `taps`. The curve is held above FIR_FLOOR_DB (-150 dB), so
+    that 0 Hz, where a falling curve reads -inf, has a logarithm; a
+    table's curve is under it only below 0.21 Hz. At 48 kHz the
+    filter follows the slope under the table down to 5 Hz within
+    0.5 dB (-89.5 dB there for `typical`, where the curve reads
+    -89.9) and has -115 dB at 0 Hz.
 
     How closely the table comes back, at the 23 band centres under
     Nyquist, worst of the four curves (the kinks of `moderate` at
@@ -207,18 +228,24 @@ def _mono(x, what: str) -> np.ndarray:
 
 def speaker(x, sr: int, curve="typical") -> np.ndarray:
     """A mono sound as a phone's speaker plays it: x through fir().
-    No gain is added or taken back: the curves are relative to their
-    own level from 1 to 4 kHz, so a sound living there keeps its
-    level and one living under 500 Hz comes out tens of dB down.
+    No gain is added or taken back. Each phone's gains are relative
+    to that phone's own level from 1 to 4 kHz, so a sound living
+    there comes out near its own level (the seven bands there
+    average -0.03 dB on `typical` and 0.00 on `moderate`; on the
+    quartiles, which are statistics of such gains, -1.00 on `thin`
+    and +1.21 on `full`: test_curves_are_the_tables) and one living
+    under 500 Hz tens of dB down.
 
     Length: len(x) + taps - 1, the filter's ring kept (4096 taps up
     to 48 kHz, 8192 to 96 kHz, 16384 to 192 kHz). Sample k of the
     output belongs to sample k of the input: a minimum-phase filter
-    has no delay to take out, nothing comes out before a click goes
-    in, and the click's peak comes out one sample later (the
-    filter's largest tap is its first or second). A flat curve (23
-    zeros, both slopes 0) returns the input followed by zeros,
-    within the rounding of a transform, 1e-12 (measured:
+    has no delay to take out and nothing comes out before a click
+    goes in. The click's peak comes out where the filter's largest
+    tap is: its first or second up to 48 kHz, so at most one sample
+    on, its fourth at 96 kHz and its eighth or ninth at 192 kHz, 21
+    to 42 microseconds from 44.1 kHz up. A flat curve (23 zeros,
+    both slopes 0) returns the input followed by zeros, within the
+    rounding of a transform, 1e-12 (measured:
     test_speaker_is_identity_on_a_flat_curve)."""
     x = _mono(x, "phone.speaker")
     h = fir(sr, curve, _taps(_rate(sr)))
@@ -353,6 +380,19 @@ def _split_fir(sr: int, fc: float) -> np.ndarray:
     return h
 
 
+def _sine_gain(z: np.ndarray) -> np.ndarray:
+    """What tanh keeps of a sine at the sine's own frequency: the
+    fundamental of tanh(z sin) over z, for each amplitude in z. 1 at
+    0, where tanh is a straight line, and 4 / (pi z) for a large z,
+    where it is a square wave. By the midpoint rule over half a
+    cycle."""
+    s = np.sin((np.arange(VB_SINE[1]) + 0.5) * (np.pi / VB_SINE[1]))
+    z = np.asarray(z, dtype=np.float64)[:, None]
+    small = z == 0.0
+    return np.where(small, 1.0, 2.0 * np.mean(np.tanh(z * s) * s, axis=1,
+            keepdims=True) / np.where(small, 1.0, z))[:, 0]
+
+
 def virtual_bass(x, sr: int, fc: float = 275.0, drive: float = 6.0,
         blend: float = 0.5, band=(300.0, 1000.0), gain_db: float = 10.0,
         keep_low: bool = True, curve="typical"):
@@ -376,9 +416,15 @@ def virtual_bass(x, sr: int, fc: float = 275.0, drive: float = 6.0,
        * u) where u is negative. The first term is symmetric and
        makes odd harmonics; the second treats the two half-waves
        differently and makes even ones. blend 1 is odd only.
-    4. Band-pass to `band` (Butterworth, 24 dB per octave, run
+    4. Take the band itself back out of that. A sine of amplitude a
+       leaves the nonlinearity with its own frequency scaled by a
+       factor that depends on a alone (_sine_gain); that factor at
+       the band's envelope, the magnitude of its analytic signal,
+       times the band, is subtracted. What is left is what the
+       nonlinearity made.
+    5. Band-pass to `band` (Butterworth, 24 dB per octave, run
        forwards: it rings after an onset and not before).
-    5. Undo the scale of step 2, add gain_db, and add the result to
+    6. Undo the scale of step 2, add gain_db, and add the result to
        the high band, and to the low band too when keep_low is true
        (a master for headphones as well); keep_low=False leaves the
        low band out (a master for the phone only).
@@ -400,29 +446,55 @@ def virtual_bass(x, sr: int, fc: float = 275.0, drive: float = 6.0,
     worth what `recovered` exceeds `added` by. All NaN for silence.
 
     Measured on an 80 Hz body decaying with a 60 ms time constant
-    (loss 39.98 LU): the defaults recover 23.54 LU for 2.05 LU
-    added, and the loss falls to 18.49. Drive 1, 2, 4, 8, 12 at the
-    default gain: 5.1, 11.0, 18.9, 26.3, 29.5 LU for 0.06, 0.22,
-    1.01, 2.96, 4.29 added. The harmonics of a steady 80 Hz tone
+    (loss 39.98 LU): the defaults recover 23.51 LU for 1.99 LU
+    added, and the loss falls to 18.45. Drive 1, 2, 4, 8, 12 at the
+    default gain: 5.1, 10.9, 18.9, 26.3, 29.5 LU for 0.03, 0.18,
+    0.96, 2.90, 4.23 added. The harmonics of a steady 80 Hz tone
     come out at the levels the nonlinearity's Fourier series and
     the band-pass give, within 0.02 dB, even ones included; at
-    blend 1 the even ones are absent (under -250 dB). A sound with
-    nothing under fc comes back unchanged to -94 dB (a 1 kHz tone).
-    Scaled by g, the input gives the output scaled by g and the
-    same report (measured: test_virtual_bass_recovers_a_thud,
+    blend 1 the even ones are absent (under -200 dB). Scaled by g,
+    the input gives the output scaled by g and the same report
+    (measured: test_virtual_bass_recovers_a_thud,
     test_virtual_bass_harmonics, test_virtual_bass_identities).
+
+    What step 4 is for. The split is 6 dB down at fc and 80 dB down
+    only from 1.4 fc, and the band-pass opens at 300 Hz, so a sound
+    between about 250 and 350 Hz is in the low band and in `band` at
+    once.
+    Left in, its own frequency comes back through the band-pass
+    turned against the sound: a steady 300 Hz tone then loses
+    5.2 dB at its own frequency and the sound is 4.7 LU quieter full
+    range for the stage (310 Hz: 0.7 LU quieter on the phone as
+    well), and a 250 Hz tone 40 dB under an 80 Hz body rings on
+    8.8 dB louder once the body has died away. With the step a
+    steady tone from 200 Hz to 1 kHz keeps its level at its own
+    frequency within 0.001 dB and gains harmonics in proportion to
+    what the low band holds of it (recovered 16.4 LU at 200 Hz, 3.1
+    at 300 Hz, 0.1 at 330 Hz, never less than 0, as `added` is); a
+    tone from 385 Hz up comes back unchanged (what is added to it
+    is under -78 dB, and under -130 dB at 1 kHz); and that quiet
+    250 Hz tone keeps its level within 0.01 dB (measured:
+    test_virtual_bass_keeps_the_fundamental).
 
     What it costs. The low band of the split is linear-phase and
     starts some milliseconds ahead of a dead-start onset, and the
     nonlinearity lifts that faint start: on the 80 Hz body the
-    output reaches -21 dB re its peak in the last millisecond
+    output reaches -23 dB re its peak in the last millisecond
     before the onset, is under -60 dB earlier than 9 ms before it,
     and is nothing earlier than the split's half-length (14.5 ms).
-    Two tones in the
-    low band intermodulate. The defaults are starting values inside
-    the ranges the literature gives (drive 4 to 8, 8 to 12 dB), not
-    settings anyone has listened to; drive is the one to set per
-    sound."""
+    The envelope of step 4 is a transform of the whole clip, so
+    silence after a sound moves the output a little: by -68 dB re
+    its peak for a 100 Hz tone cut dead at both ends with a second
+    of silence behind it, by -108 dB for the 80 Hz body
+    (test_virtual_bass_identities).
+    Two tones in the low band intermodulate. A harmonic made for a
+    note lands on the note's own harmonic in whatever phase they
+    meet: a 300 Hz note with its second and third harmonics 6 and
+    12 dB down comes out 0.8 LU quieter on the phone with the third
+    in sine phase and 2.0 LU louder with it reversed. The defaults
+    are starting values inside the ranges the literature gives
+    (drive 4 to 8, 8 to 12 dB), not settings anyone has listened
+    to; drive is the one to set per sound."""
     x = _mono(x, "phone.virtual_bass")
     sr = _rate(sr)
     key = _curve(curve)
@@ -444,8 +516,16 @@ def virtual_bass(x, sr: int, fc: float = 275.0, drive: float = 6.0,
     peak = float(np.abs(low).max())
     y = dry if keep_low else dry - low
     if peak > 0.0 and gain_db > -np.inf:
-        t = np.tanh((drive / peak) * low)
+        u = low / peak
+        t = np.tanh(drive * u)
         harm = blend * t + (1.0 - blend) * np.minimum(t, 0.0)
+        # step 4. The envelope is read on the band followed by as much
+        # silence again, so that the end of a clip does not reach its
+        # start through the transform
+        env = np.abs(hilbert(u, next_fast_len(2 * len(u))))[:len(u)]
+        z = np.linspace(0.0, drive * float(env.max()), VB_SINE[0])
+        harm -= (0.5 * (1.0 + blend) * drive) * np.interp(drive * env, z,
+                _sine_gain(z)) * u
         sos = butter(VB_ORDER, (lo, hi), "band", fs=sr, output="sos")
         y = y + (peak * 10.0 ** (gain_db / 20.0)) * sosfilt(sos, harm)
     e_x, e_xs = _both(x, sr, curve)

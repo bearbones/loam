@@ -440,9 +440,13 @@ measures that amount.
 `phone.CURVES` (the same object as `loud.PHONE_CURVES`, where the numbers are
 written) holds four entries, each `dict(db, below, above)`: `db` is 23 gains
 in dB, one for each third-octave band of `phone.BANDS_HZ` (100 Hz to 16 kHz,
-nominal centres), relative to the mean of that curve's seven bands from 1 to
-4 kHz; `below` and `above` are the slopes, in dB per octave, at which the
-curve is continued under 100 Hz (12) and over 16 kHz (24).
+nominal centres); `below` and `above` are the slopes, in dB per octave, at
+which the curve is continued under 100 Hz (12) and over 16 kHz (24). Each
+phone's gains were taken relative to the mean of that phone's own seven
+bands from 1 to 4 kHz, and the tables are statistics of such gains. The
+seven bands of a table therefore average 0 only for the median and for the
+mean of two: -0.03 dB on `typical`, 0.00 on `moderate`, -1.00 on `thin` and
++1.21 on `full` (measured: `test_curves_are_the_tables`).
 
 | Name | What it is | 100 Hz | 250 Hz | 500 Hz | 1 kHz | 2 kHz | 4 kHz | 8 kHz | 16 kHz |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -458,8 +462,9 @@ bands from 100 to 160 Hz were within 10 dB of the room, so those three
 columns are upper bounds. The slopes outside the table are a model, not a
 measurement. A curve passed to any function below is a name in `CURVES` or a
 dict in the same form; a gain of `None` or `NaN` marks a band that was not
-measured, and the curve then runs straight between its neighbours
-(measured: `test_curves_are_the_tables`).
+measured, and the curve then runs straight between its neighbours. A
+negative `below`, a curve that rises without end toward 0 Hz, is refused
+with a `ValueError` (measured: `test_curves_are_the_tables`).
 
 ### Functions
 
@@ -469,13 +474,13 @@ and `files.to_mono` is the caller's call.
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `curve_db(hz, curve="typical")` | dB, float or array | The curve at any frequency: straight lines between the band centres on a log-frequency axis, the two slopes outside them. 0 Hz reads `-inf` unless `below` is 0. |
-| `fir(sr, curve="typical", taps=4096)` | `(taps,)`, read-only | The curve as a minimum-phase FIR filter (cepstral method). The design is cached. |
-| `speaker(x, sr, curve="typical")` | `(n + taps - 1,)` | `x` through `fir()`, the filter's ring kept: 4096 taps up to 48 kHz, 8192 to 96 kHz, 16384 to 192 kHz. No gain is added or taken back. Nothing comes out before the input starts. |
+| `fir(sr, curve="typical", taps=4096)` | `(taps,)`, read-only | The curve as a minimum-phase FIR filter (cepstral method). The design is cached, also for a curve with bands not measured, written as `None` or as `NaN`. |
+| `speaker(x, sr, curve="typical")` | `(n + taps - 1,)` | `x` through `fir()`, the filter's ring kept: 4096 taps up to 48 kHz, 8192 to 96 kHz, 16384 to 192 kHz. No gain is added or taken back. Nothing comes out before the input starts; a click's peak comes out at the filter's largest tap, at most one sample on up to 48 kHz, three samples on at 96 kHz and seven or eight at 192 kHz (21 to 42 microseconds from 44.1 kHz up). |
 | `offset_db(curve="typical")` | LU | What `loss` subtracts so that white noise from 1 to 4 kHz reads 0: -1.05 for `typical`, -0.15 for `thin`, -2.11 for `full`, -1.24 for `moderate` (closed form: an integral of the curve and the K-weighting over the band). |
 | `loss(x, sr, curve="typical")` | LU | The K-weighted level of `x` minus the K-weighted level of `speaker(x)`, minus `offset_db(curve)`. Positive is fainter. Energies over the whole clip and 0.1 s after it, ungated, read as one channel. `NaN` for silence and for no samples. |
 | `relative_loss(x, sr, ref, ref_sr, curve="typical")` | LU | `loss(x)` minus `loss(ref)`, each at its own rate: how much more the phone takes from a sound than from a reference sound. The offset cancels. |
 | `biquads(sr)` | `(2, 6)` array | `BIQUADS` as second-order sections for `scipy.signal.sosfilt`: the high-pass with the gain in it, then the low-pass. Raises when `sr` is not above twice the low-pass corner. |
-| `virtual_bass(x, sr, fc=275.0, drive=6.0, blend=0.5, band=(300.0, 1000.0), gain_db=10.0, keep_low=True, curve="typical")` | `(y, report)` | Harmonics of the band under `fc`, band-passed to `band` and added at `gain_db`. `y` is `len(x)` plus a tail (1339 samples at 48 kHz by default) and is not limited. `report = dict(recovered, added, loss_before, loss_after, low_db)`: `recovered` is the rise in K-weighted level through `curve`, `added` the rise full range, both in LU; `loss_after = loss_before - recovered + added`; `low_db` is the peak of the band under `fc` in dBFS. `keep_low=False` leaves that band out of `y`. `gain_db=-inf` mutes the harmonics. |
+| `virtual_bass(x, sr, fc=275.0, drive=6.0, blend=0.5, band=(300.0, 1000.0), gain_db=10.0, keep_low=True, curve="typical")` | `(y, report)` | Harmonics of the band under `fc`, with that band itself taken back out of them, band-passed to `band` and added at `gain_db`. `y` is `len(x)` plus a tail (1339 samples at 48 kHz by default) and is not limited. `report = dict(recovered, added, loss_before, loss_after, low_db)`: `recovered` is the rise in K-weighted level through `curve`, `added` the rise full range, both in LU; `loss_after = loss_before - recovered + added`; `low_db` is the peak of the band under `fc` in dBFS. `keep_low=False` leaves that band out of `y`. `gain_db=-inf` mutes the harmonics. |
 
 `BIQUADS = dict(hp_hz=1000.0, hp_q=0.41, lp_hz=8000.0, lp_q=0.52,
 gain_db=4.1)` is the `typical` curve as a second-order high-pass, a
@@ -521,7 +526,10 @@ than the plain noise.
   table at the band centres under Nyquist within 0.18 dB at 48 kHz, 0.17 at
   44.1 kHz, 0.11 at 32 kHz and less at every lower rate, worst of the four
   curves (0.06 dB for `typical` at 48 kHz), and within 0.2 dB between the
-  centres from 40 Hz to 0.49 of the rate (measured:
+  centres from 40 Hz to 0.49 of the rate. Under the table the filter
+  follows the 12 dB per octave down to 5 Hz within 0.5 dB and has -115 dB
+  at 0 Hz (`typical` at 48 kHz); the curve is held above -150 dB for the
+  design, which a table's curve is under only below 0.21 Hz (measured:
   `test_fir_reproduces_the_table`).
 - **Negative control**: the three profiles of `loud.PROFILES` take 0.68,
   3.01 and 0.01 dB from the 500 Hz tone that `loss` reads 12.25 LU down
@@ -548,29 +556,56 @@ than the plain noise.
   44.1 and 48 kHz; at 24, 32 and 96 kHz the worst band is 6.0 to 6.5 dB out
   (measured: `test_biquads_follow_the_typical_curve`).
 - **`virtual_bass`**, on the 80 Hz impact body (loss 39.98 LU). Known
-  answer: the defaults recover 23.54 LU for 2.05 LU added, and the loss
-  falls to 18.49 LU; drive 1, 2, 4, 8, 12 recovers 5.1, 11.0, 18.9, 26.3,
-  29.5 LU for 0.06, 0.22, 1.01, 2.96, 4.29 LU added; `keep_low=False`
-  recovers the same and takes 2.29 LU off the level full range. The
+  answer: the defaults recover 23.51 LU for 1.99 LU added, and the loss
+  falls to 18.45 LU; drive 1, 2, 4, 8, 12 recovers 5.1, 10.9, 18.9, 26.3,
+  29.5 LU for 0.03, 0.18, 0.96, 2.90, 4.23 LU added; `keep_low=False`
+  recovers the same and takes 2.36 LU off the level full range. The
   harmonics of a steady 80 Hz tone are at the levels the Fourier series of
   the nonlinearity and the band-pass give, within 0.02 dB. Negative
-  control: a plain gain of 2.05 dB recovers 2.05 LU, exactly what it adds;
+  control: a plain gain of 1.99 dB recovers 1.99 LU, exactly what it adds;
   twice the band under 250 Hz added to the sound adds 9.29 LU full range
   for 7.54 LU on the phone; and at `blend=1` the even harmonics are absent
-  (under -250 dB). Identity: with `gain_db=-inf` the output is the input
+  (under -200 dB). Identity: with `gain_db=-inf` the output is the input
   followed by zeros, sample for sample; the band the split takes from an
   80 Hz tone is the tone within 0.01 dB, and from a 1 kHz tone nothing
   (under -90 dB); an input scaled by 0.1 gives the output scaled by 0.1 and
   the same report (measured: `test_virtual_bass_recovers_a_thud`,
   `test_virtual_bass_harmonics`, `test_virtual_bass_identities`).
+- **`virtual_bass` adds harmonics and leaves the sound's own frequencies**.
+  The split is 6 dB down at `fc` and 80 dB down from 1.4 `fc`, and the
+  band-pass opens at 300 Hz, so a sound between about 250 and 350 Hz is in
+  the low band and in `band` at once. The low band is therefore taken back out
+  of what the nonlinearity returns: the gain a sine keeps through it at its
+  own frequency, read at the band's envelope, times the band. Known answer:
+  a steady tone from 200 Hz to 1 kHz keeps its level at its own frequency
+  within 0.001 dB; `recovered` is 16.35 LU at 200 Hz, 3.07 at 300 Hz, 0.08
+  at 330 Hz, and neither it nor `added` is under 0; from 385 Hz up nothing
+  is added (under -78 dB re the tone, under -130 dB at 1 kHz); a 250 Hz
+  tone 40 dB under the 80 Hz body keeps its level within 0.01 dB after the
+  body has died away. Negative control: with the low band left in, a
+  300 Hz tone loses 5.2 dB at its own frequency and the sound is 4.7 LU
+  quieter full range for the stage, a 310 Hz tone is 0.7 LU quieter on the
+  phone, and the quiet 250 Hz tone rings on 8.8 dB louder. Identity: the
+  gain taken out is 1 for a small sine and 4 / (pi z) for a sine of large
+  amplitude z (measured: `test_virtual_bass_keeps_the_fundamental`).
 - **Register of `virtual_bass`**: what arrives on the phone is the pitch of
   a low sound, not its weight. The split is linear-phase, and the
   nonlinearity lifts its faint start ahead of a dead-start onset: on the
-  80 Hz body the output is at -21 dB re its peak in the last millisecond
+  80 Hz body the output is at -23 dB re its peak in the last millisecond
   before the onset and under -60 dB earlier than 9 ms before it (measured:
-  `test_virtual_bass_recovers_a_thud`). Two tones in the low band
-  intermodulate. The defaults lie inside the ranges the literature gives
-  (drive 4 to 8, 8 to 12 dB of gain) and have not been set by listening.
+  `test_virtual_bass_recovers_a_thud`). The envelope the low band is
+  taken out by is a transform of the whole clip, so silence after a sound
+  moves the output a little: by -68 dB re its peak for a 100 Hz tone cut
+  dead at both ends with a second of silence behind it, by -108 dB for the
+  80 Hz body (measured: `test_virtual_bass_identities`). Two tones in the
+  low band intermodulate. A harmonic made for a note lands on the note's own
+  harmonic in whatever phase they meet: a 300 Hz note with its second and
+  third harmonics 6 and 12 dB down comes out 0.8 LU quieter on the phone
+  with the third in sine phase (that harmonic 3.5 dB down) and 2.0 LU
+  louder with it reversed (measured:
+  `test_virtual_bass_keeps_the_fundamental`). The defaults lie inside the
+  ranges the literature gives (drive 4 to 8, 8 to 12 dB of gain) and have
+  not been set by listening.
 
 ### Measuring a phone: `tools/mic_phone_measure.py`
 
@@ -586,10 +621,12 @@ file without `--force`. `analyse` reads a recording of that signal, made at
 44.1 kHz or more with a measurement microphone, and prints JSON:
 `dict(source, sr, drift_ppm, hz, curve, over_room_db, runs)`. `curve` is an
 entry in the form of `CURVES` with the mean of its seven bands from 1 to
-4 kHz at 0, and goes to `speaker` or `loss` as it is; `null` marks a band
-not measured. `source` is the recording's `sha12`; the output names no
-file. The same two steps are `signal()`, `make()` and `analyse()` in the
-module.
+4 kHz at 0, as one phone's gains are (the tables `thin` and `full`, being
+quartiles, sit at -1.00 and +1.21 dB there), and goes to `speaker` or
+`loss` as it is; `null` marks a band not measured. `source` is the
+recording's `sha12`; the output names no file. `--seed` is the seed the
+file was made with. The same two steps are `signal()`, `make()` and
+`analyse()` in the module.
 
 How it reads the recording: the sweep is found, then the two clicks; the
 recording is resampled with `files.warp` so that the clicks are 6 s apart,
@@ -598,12 +635,24 @@ the sweep is divided out, which leaves an impulse response; that response
 is read through a gate of 5 ms, which shuts out later reflections and is
 used from 630 Hz up, and through a window of 150 ms, used from 160 Hz to
 1 kHz and moved to the gate's level over the three bands they share, where
-the curve is the mean of the two; the silent stretch gets
-the same treatment, and a band that does not stand 10 dB over it is
-dropped. The bands at 100 and 125 Hz are never read. `runs` holds the band
-levels of each noise run against the file's own, the run's level from 1 to
-4 kHz taken out as `gain_db`: a phone that turns its bass down as the level
-goes up shows it there.
+the curve is the mean of the two; the silent stretch gets the same
+treatment, and a band that does not stand 10 dB over it is dropped. In the
+three shared bands a band must stand over the room in both readings, and
+only such bands set the long window's level. The bands at 100 and 125 Hz
+are never read. `runs` holds the band levels of each noise run against the
+file's own, the run's level from 1 to 4 kHz taken out as `gain_db`: a phone
+that turns its bass down as the level goes up shows it there.
+
+What it refuses, each with a one-line reason: a clipped recording, one with
+flat tops at its extremes (`rulers.clipped_runs`), since clipping takes
+most from the plateau the curve is referred to and nothing in the reading
+would show it; a recording whose two clicks do not correlate to 0.5 (they
+are missing, or under the room's noise), since a clock offset read from
+noise would be applied like any other; one whose clicks are more than 10 ms
+off their spacing, 1667 ppm, which is as far as an offset is read; one that
+does not hold the whole signal; and one in which a sweep band from 1 to
+4 kHz does not stand over the room. A take whose noise runs or silence are
+digital zeros is read, and its runs come back `null`.
 
 Controls, on simulated recordings (the test signal through `speaker()`,
 then a resampling, a delay and added noise):
@@ -621,16 +670,47 @@ then a resampling, a delay and added noise):
   0.3 LU. The noise run at -30 dBFS is under that room in every band and
   reads nothing; the runs at -20 and -12 dBFS keep 13 and 14 bands
   (measured: `test_measure_recovers_a_known_curve`,
-  `test_measure_gate_shuts_out_a_reflection`).
+  `test_measure_gate_shuts_out_a_reflection`). The same recording made at
+  44.1 kHz, with no room, gives the curve within 0.03 dB and the three run
+  gains within 0.01 dB of those at 48 kHz; a clock 1500 ppm slow after 9 s
+  of lead-in, where the resampling moves the first click by 13.5 ms, is
+  read as 1500 ppm within 1 with every band within 0.05 dB (measured:
+  `test_measure_at_another_rate_seed_and_lead`).
 - **Negative control**: kept in spite of the room, 160 and 200 Hz read 9.4
   and 5.5 dB too high (measured: `test_measure_recovers_a_known_curve`).
   With a clock 800 ppm fast and no resampling the bands from 8 kHz up read
   3.4 to 10.1 dB short, their part of the response having arrived before
   the gate opens; resampled, every band is within 0.05 dB (measured:
-  `test_measure_needs_the_clock_corrected`).
+  `test_measure_needs_the_clock_corrected`). With noise from 560 to 710 Hz
+  at -26 dBFS in the room, 630 Hz stands only 7.7 dB over it through the
+  long window and is dropped, and the bands kept are within 0.15 dB; read
+  anyway it is 1.3 dB high and the bands from 160 to 500 Hz are 0.46 to
+  0.60 dB low (measured:
+  `test_measure_drops_a_band_by_its_weaker_reading`). The signal of seed 1
+  read with seed 0 has runs up to 1.2 dB from the file's own (measured:
+  `test_measure_at_another_rate_seed_and_lead`).
+- **The clicks**: the correlation of the two clicks, 1 for two stretches
+  that are the same but for a shift, must reach 0.5. Thirty rooms of each
+  kind on the clicks as `typical` plays them: in white noise at -40 dBFS
+  every lag is right and the correlation is 0.87 or more; at -30 dBFS every
+  lag is right from 0.39, and such a room is refused with the rest. The
+  wrong lags (13 of 30 or more in white and pink noise at -20 dBFS, in
+  white noise at -12 dBFS and in the 9 dB per octave room at full scale)
+  come with 0.27 or less, and noise against noise or a click against noise
+  reads 0.11 or less. A reflection 3 dB under the click at 5 ms lowers
+  nothing. Recordings with the first click missing, with both missing under
+  hiss at -70 dBFS, in white noise at -16 dBFS and in pink noise at
+  -20 dBFS are refused; in white noise at -40 dBFS the offset is read as
+  300 ppm within 1. Clocks 1800 and 3000 ppm apart are refused by that
+  figure. A recording with the input 6 dB or 14 dB too hot (5 and 11554
+  flat tops) is refused as clipped; a 16-bit copy of the test file itself
+  holds 14 flat tops, where the crests of its noise runs were held, and is
+  refused too (measured: `test_measure_refuses_what_it_cannot_read`).
 - **Identity**: the test signal as its own recording reads an offset of 0,
   three runs with no gain, and a curve flat within 0.31 dB (measured:
-  `test_measure_of_its_own_signal_is_flat`).
+  `test_measure_of_its_own_signal_is_flat`); so does the signal of another
+  seed read with that seed (measured:
+  `test_measure_at_another_rate_seed_and_lead`).
 - **Register**: an offset of 300 ppm left uncorrected moves no band by more
   than 0.5 dB, because the gate follows the response's peak; the resampling
   matters from several hundred ppm (measured:
