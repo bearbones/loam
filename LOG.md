@@ -60,8 +60,11 @@ which.
   raised 11 findings; 10 are fixed, one rejected (the phone-speaker switch
   changes level, which it is meant to show).
 - **Not verified**: no phone browser has run the page; it was driven in
-  headless desktop Chrome only. The phone-speaker switch still uses filter
-  constants fitted to analogue prototypes.
+  headless desktop Chrome only. The phone-speaker switch at first used filter
+  constants fitted to analogue prototypes (6.5 to 6.9 dB out at 16 kHz in
+  Chrome); it now runs `phone.BIQUADS`, and Chrome's response for the page's
+  own filter chain agrees with the library's within 0.002 dB at 44.1 and
+  48 kHz.
 
 ## 2026-12-30 — loam.mic: rulers for short lines, a session gain, the decoded peak
 
