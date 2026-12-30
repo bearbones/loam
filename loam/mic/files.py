@@ -29,8 +29,8 @@ rate.
 - phone_channel() makes a clean signal resemble a phone take.
 - sha12() names a sound by its samples, never by its file name.
 - guard_out() is the path guard every writer in the wing calls: a
-  path inside the work tree is refused unless it is under render/,
-  which git ignores.
+  path inside the work tree is refused unless it is a file under
+  render/, which git ignores.
 
 Scaling: integer PCM divides by 2^(bits-1) on the way in and
 multiplies by the same on the way out, so a PCM file read and
@@ -51,6 +51,7 @@ the source to ffmpeg, and that name is taken out of any error before
 it is raised.
 """
 
+import errno
 import hashlib
 import mmap
 import os
@@ -103,6 +104,18 @@ _GUID_TAIL = bytes.fromhex("000000001000800000aa00389b71")
 
 _MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
         48000)
+# the bitrates an mp3 stream can state, kbit/s, by the highest rate of
+# each family: MPEG-2.5 (8 to 12 kHz), MPEG-2 (16 to 24), MPEG-1
+_MP3_KBIT = ((12000, (8, 16, 24, 32, 40, 48, 56, 64)),
+        (24000, (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)),
+        (48000, (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256,
+            320)))
+# encode()'s default bitrates per channel. Vorbis: (rates under, kbit)
+MP3_KBIT = 96
+VORBIS_KBIT = ((16000, 40), (None, 80))
+# demuxers that read OTHER files: a playlist or a script, not a sound
+_INDIRECT = frozenset(("concat", "hls", "applehttp", "dash", "imf",
+        "webm_dash_manifest", "sdp", "rtsp"))
 _AAC_RATES = _MP3_RATES + (64000, 88200, 96000)
 _LOSSLESS = ("pcm_", "flac", "alac", "wavpack", "ape", "tta", "mlp",
         "truehd")
@@ -191,28 +204,79 @@ def _trees() -> tuple:
     return tuple(dict.fromkeys(out))
 
 
+def _resolved(path) -> Path:
+    """A path made absolute, symlinks and `..` resolved. A leading
+    `~` or `~user` is expanded as a shell expands it; a name that
+    only begins with one (`~draft.wav`, where no such user exists)
+    is a file's own name and is left as it stands. A chain of
+    symlinks that never ends is an OSError (ELOOP) on every Python:
+    up to 3.12 pathlib reports it as a RuntimeError whose text is
+    the absolute path."""
+    p = Path(os.path.expanduser(os.fspath(path)))
+    try:
+        return p.resolve()
+    except RuntimeError:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP),
+                os.fspath(path)) from None
+
+
+def _under(p: Path, tree: Path, ids: dict):
+    """The part of p below tree, or None when p is not inside it.
+
+    By spelling first. Then by identity: `ids` maps the device and
+    inode of every existing directory on the way to p to that
+    directory, and a tree that is one of them holds p however the
+    path spells it. Resolving a path does not fold letter case, so
+    on a volume that ignores case (the default on macOS and Windows)
+    /Work/LOAM/take.wav is inside a tree at /Work/loam and no
+    comparison of names says so."""
+    if p.is_relative_to(tree):
+        return p.relative_to(tree)
+    try:
+        st = os.stat(tree)
+    except OSError:
+        return None
+    at = ids.get((st.st_dev, st.st_ino))
+    return None if at is None else p.relative_to(at)
+
+
 def guard_out(path) -> Path:
     """The path guard every writer calls first. Returns the resolved
     path, or raises PermissionError when it lies inside the loam work
-    tree and not under render/ (the one directory git ignores), so a
-    recording or anything derived from one cannot land where it could
-    be committed. Symlinks are resolved before the test; paths outside
-    the tree (a temporary directory, another project) pass. Nothing is
-    created.
+    tree and is not a file under render/ (the one directory git
+    ignores), so a recording or anything derived from one cannot
+    land where it could be committed. Symlinks are resolved before
+    the test; paths outside the tree (a temporary directory, another
+    project) pass. Nothing is created.
+
+    `render` itself is refused: the ignore rule is `render/`, which
+    matches a directory, so in a fresh clone (no render/ yet) a FILE
+    of that name at the top of the tree would be untracked and one
+    `git add -A` from committed. Only names below it are open, and
+    the name is compared as git's rule spells it: `Render/` is not
+    render/, even on a volume where it is the same directory.
 
     Every work tree of this repository is guarded, not only the one
     this copy of loam runs from: the main checkout and each linked
     worktree, wherever it lives (_trees). The innermost tree that
     holds the path decides, and only that tree's own render/ is
-    open."""
-    p = Path(path).expanduser().resolve()
-    held = [t for t in _trees() if p.is_relative_to(t)]
+    open. A tree holds a path when it is one of the path's
+    directories, whatever the spelling (_under)."""
+    p = _resolved(path)
+    ids = {}
+    for a in (p, *p.parents):
+        try:
+            st = os.stat(a)
+        except OSError:
+            continue
+        ids.setdefault((st.st_dev, st.st_ino), a)
+    held = [r for r in (_under(p, t, ids) for t in _trees()) if r is not None]
     if held:
-        root = max(held, key=lambda t: len(t.parts))
-        if not p.is_relative_to(root / "render"):
+        rel = min(held, key=lambda r: len(r.parts))     # the innermost tree
+        if len(rel.parts) < 2 or rel.parts[0] != "render":
             raise PermissionError(
-                    f"{p.relative_to(root)} is inside the work tree; "
-                    "write under render/ or outside the tree")
+                    f"{rel} is inside the work tree; write under "
+                    "render/ or outside the tree")
     return p
 
 
@@ -406,15 +470,18 @@ def _env() -> dict:
     return {k: v for k, v in os.environ.items() if k != "FFREPORT"}
 
 
-def _scrub(text: str, hide) -> str:
-    """Take the paths in hide out of a message: each becomes the
-    word "input", and what is left of its directory goes too."""
+def _scrub(raw: bytes, hide) -> str:
+    """Take the paths in hide out of what a binary printed: each
+    becomes the word "input", and what is left of its directory goes
+    too. The search is made in BYTES, before the message is decoded:
+    a path need not be valid UTF-8, and one that is not decodes to
+    replacement characters that no spelling of the path matches."""
     for path in hide:
         full = Path(path).resolve()
         for form in ("file:" + str(full), str(full), str(path)):
-            text = text.replace(form, "input")
-        text = text.replace(str(full.parent) + os.sep, "")
-    return text
+            raw = raw.replace(os.fsencode(form), b"input")
+        raw = raw.replace(os.fsencode(str(full.parent) + os.sep), b"")
+    return raw.decode("utf-8", "replace")
 
 
 def _run(cmd, ok=(0,), hide=()):
@@ -423,7 +490,7 @@ def _run(cmd, ok=(0,), hide=()):
     path cut in half can no longer be recognised)."""
     r = subprocess.run(cmd, capture_output=True, check=False, env=_env())
     if r.returncode not in ok:
-        text = _scrub(r.stderr.decode("utf-8", "replace"), hide)
+        text = _scrub(r.stderr, hide)
         raise RuntimeError(
                 f"{Path(cmd[0]).name} failed: {text.strip()[-400:]}")
     return r
@@ -441,11 +508,28 @@ _LAYOUTS = {"mono": 1, "stereo": 2, "2.1": 3, "3.0": 3, "3.1": 4,
         "hexagonal": 6, "6.1": 7, "7.0": 7, "7.1": 8, "octagonal": 8}
 
 
+def _one_file(fmt: str) -> None:
+    """Refuse a container that is a list of OTHER files. ffmpeg
+    follows an HLS playlist to any local path it names and an
+    ffconcat script to its neighbours, whatever the file is called,
+    and would hand back their audio as this file's. A take is the
+    samples of one file. fmt is ffmpeg's name for the demuxer it
+    chose, a comma-separated list where it has several."""
+    names = _INDIRECT.intersection(fmt.split(","))
+    if names:
+        raise ValueError(
+                f"a playlist or script ({sorted(names)[0]}), not a sound "
+                "file: it names other files, and only a file's own "
+                "samples are read")
+
+
 def _probe_ffprobe(exe: str, path):
     out = _run([exe, "-v", "error", "-select_streams", "a:0",
-            "-show_entries", "stream=codec_name,sample_rate,channels",
-            "-of", "default=nw=1", _src(path)], hide=(path,)).stdout.decode()
+            "-show_entries", "stream=codec_name,sample_rate,channels"
+            ":format=format_name", "-of", "default=nw=1", _src(path)],
+            hide=(path,)).stdout.decode()
     kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    _one_file(kv.get("format_name", ""))
     if "sample_rate" not in kv:
         raise ValueError("no audio stream found")
     return kv["codec_name"], int(kv["sample_rate"]), int(kv["channels"])
@@ -458,6 +542,8 @@ def _probe_stderr(exe: str, path):
     1), and the call carries the clean flags like every other."""
     err = _run([exe, "-hide_banner", "-nostdin", "-i", _src(path), *_CLEAN],
             ok=(0, 1), hide=(path,)).stderr.decode("utf-8", "replace")
+    f = re.search(r"^Input #0, (.+?), from ", err, re.M)
+    _one_file(f.group(1) if f else "")
     m = re.search(r"Stream #[^\n]*?Audio: (\w+)[^\n]*?, (\d+) Hz, "
             r"([^,\n]+)", err)
     if m is None:
@@ -474,7 +560,8 @@ def _probe_stderr(exe: str, path):
 
 
 def _probe(path):
-    """(codec, sr, channels) of the first audio stream."""
+    """(codec, sr, channels) of the first audio stream. A playlist
+    is refused here, before anything is decoded (_one_file)."""
     exe = shutil.which("ffprobe")
     if exe is not None:
         codec, sr, ch = _probe_ffprobe(exe, path)
@@ -522,7 +609,9 @@ def read(path, to_sr=None, mono: bool = False):
     (ADPCM, mu-law, MP3), needs the ffmpeg binary and raises
     MissingBackend without it. That path returns float32 precision,
     which holds 24-bit PCM exactly. A file whose header states a rate
-    outside 1 kHz to 768 kHz raises ValueError."""
+    outside 1 kHz to 768 kHz raises ValueError, and so does a
+    playlist or a concat script, which holds no sound of its own
+    (_one_file)."""
     x = None
     if _wav_end(_head(path)) is not None:
         buf = Path(path).read_bytes()
@@ -619,9 +708,16 @@ def write(path, x, sr: int, bits: int = 16, dither: bool = False,
 
     The file is written under a temporary name beside its destination
     and moved into place, so a failed write leaves no half file and
-    an existing file is replaced, never rewritten in place."""
+    an existing file is replaced, never rewritten in place.
+
+    sr must lie in the span read() accepts, 1 kHz to 768 kHz: a file
+    this module wrote is one it reads back."""
     p = guard_out(path)
     sr = _rate(sr)
+    if not RATE_MIN <= sr <= RATE_MAX:
+        raise ValueError(
+                f"cannot write a WAV at {sr} Hz: rates from {RATE_MIN} "
+                f"to {RATE_MAX} Hz are written, the span read() accepts")
     x = _signal(x)
     ch = 1 if x.ndim == 1 else x.shape[1]
     if ch not in (1, 2):
@@ -933,6 +1029,39 @@ def _ffmpeg_encode(src: Path, out: Path, args) -> None:
             hide=(src, out))
 
 
+def _kbit(codec: str, rate: int, ch: int, kbit) -> int:
+    """The bitrate an encode is made at, kbit/s in all: the default
+    for the codec, the rate and the channel count when kbit is None,
+    and for mp3 the nearest bitrate the format can state.
+
+    An mp3 frame states one of fourteen bitrates, and which fourteen
+    depends on the rate: 8 to 64 kbit/s at 8 to 12 kHz, 8 to 160 at
+    16 to 24 kHz, 32 to 320 from 32 kHz. LAME moves any other
+    request to the nearest of them (the lower of two equally near)
+    without a word, so the same is done here first, and what
+    encode() reports is what the file holds: 96 kbit/s asked of an
+    8 kHz clip is a 64 kbit/s stream.
+
+    Vorbis is a variable-rate coder and takes the figure as a
+    target; libvorbis refuses a target outside what it has tuned
+    for the rate, which under 16 kHz ends at 40 kbit/s per channel
+    (8 kHz) or 48 (11.025 and 12 kHz). Hence the lower default
+    there."""
+    if kbit is None:
+        if codec == "mp3":
+            kbit = MP3_KBIT * ch
+        else:
+            kbit = next(k for top, k in VORBIS_KBIT
+                    if top is None or rate < top) * ch
+    kbit = int(kbit)
+    if kbit <= 0:
+        raise ValueError(f"kbit must be a positive bitrate: {kbit}")
+    if codec == "mp3":
+        table = next(t for top, t in _MP3_KBIT if rate <= top)
+        kbit = min(table, key=lambda b: (abs(b - kbit), b))
+    return kbit
+
+
 def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
         to_sr=None, over: str = "raise") -> dict:
     """Encode to mp3 (libmp3lame) or Ogg Vorbis (libvorbis) with the
@@ -951,10 +1080,19 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
              ffmpeg's decoder, not about every player.
     frames   samples the decoder returns, at `sr`.
     sha12    sha12 of the source samples.
-    kbit     total bitrate in kbit/s. None picks 96 per channel for
-             mp3 and 80 per channel for Vorbis: rates at which the
-             tone-plus-noise control in the tests decodes with a
-             correlation of 0.99 against the source.
+    kbit     total bitrate in kbit/s, as the file holds it. None
+             picks 96 per channel for mp3 and 80 per channel for
+             Vorbis: rates at which the tone-plus-noise control in
+             the tests decodes with a correlation of 0.99 against
+             the source. Under 16 kHz the Vorbis default is 40 per
+             channel, the most libvorbis takes at 8 kHz. For mp3 the
+             figure is moved to the nearest bitrate the format has
+             at that rate (_kbit), so the report states the stream
+             and not the request: at 8 to 12 kHz an mp3 holds 64
+             kbit/s at most, at 16 to 24 kHz 160. For Vorbis it is
+             the target of a variable-rate coder, and `bytes` is
+             what came of it; a target libvorbis does not take at
+             the rate raises ValueError.
     to_sr    resample first with resample(); ffmpeg is never allowed
              to. mp3 holds only 8 to 48 kHz in nine steps and raises
              on anything else.
@@ -984,8 +1122,7 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
                 f"of {_MP3_RATES}")
     y = resample(x, sr, rate)
     ch = 1 if y.ndim == 1 else y.shape[1]
-    if kbit is None:
-        kbit = (96 if codec == "mp3" else 80) * ch
+    kbit = _kbit(codec, rate, ch, kbit)
     if codec == "mp3":
         name, args = "out.mp3", ("-c:a", "libmp3lame", "-id3v2_version",
                 "0", "-write_xing", "1", "-f", "mp3")
@@ -994,7 +1131,15 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
     with tempfile.TemporaryDirectory() as d:
         src, out = Path(d) / "in.wav", Path(d) / name
         write(src, y, rate, bits=32, over=over)
-        _ffmpeg_encode(src, out, ("-b:a", f"{int(kbit)}k", *args))
+        try:
+            _ffmpeg_encode(src, out, ("-b:a", f"{kbit}k", *args))
+        except RuntimeError as e:
+            if codec == "vorbis" and "encoder setup failed" in str(e):
+                raise ValueError(
+                        f"libvorbis does not take {kbit} kbit/s for {ch} "
+                        f"channel(s) at {rate} Hz; pass another kbit "
+                        "(kbit=None picks one it takes)") from None
+            raise
         dec, dec_sr, _ = _decode(out)
         if dec_sr != rate:
             raise ValueError(f"{codec} at {kbit} kbit/s cannot hold "
@@ -1005,8 +1150,20 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
     delay = _lag(to_mono(y, "left"), to_mono(dec, "left"),
             max_lag=rate // 4)
     return dict(secs=len(x) / sr, bytes=size, codec=codec,
-            kbit=int(kbit), sr=rate, delay_s=delay / rate,
+            kbit=kbit, sr=rate, delay_s=delay / rate,
             frames=len(dec), sha12=sha12(x))
+
+
+def _both_ways(sos: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """A filter run forwards and backwards over y: zero phase. The
+    ends are padded by reflection as scipy pads them (nine samples a
+    section and three more), or by what the clip has when it is
+    shorter than that, so a clip of any length comes back at its own
+    length."""
+    if len(y) == 0:
+        return y.copy()
+    pad = min(3 * (2 * len(sos) + 1), len(y) - 1)
+    return sosfiltfilt(sos, y, padlen=pad)
 
 
 def phone_channel(x, sr: int, hp_hz=120.0, lp_hz=7200.0,
@@ -1036,10 +1193,10 @@ def phone_channel(x, sr: int, hp_hz=120.0, lp_hz=7200.0,
         raise ValueError("phone_channel is mono: call to_mono first")
     y = x.copy()
     if hp_hz is not None:
-        y = sosfiltfilt(butter(2, hp_hz, "high", fs=sr, output="sos"), y)
+        y = _both_ways(butter(2, hp_hz, "high", fs=sr, output="sos"), y)
     if lp_hz is not None and lp_hz < 0.5 * sr:
-        y = sosfiltfilt(butter(4, lp_hz, "low", fs=sr, output="sos"), y)
-    if aac_kbps is None:
+        y = _both_ways(butter(4, lp_hz, "low", fs=sr, output="sos"), y)
+    if aac_kbps is None or len(y) == 0:
         return y
     need("ffmpeg", "aac")
     rate = sr if sr in _AAC_RATES else 48000

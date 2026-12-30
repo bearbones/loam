@@ -337,6 +337,81 @@ def test_clipped_runs_on_square_waves():
     assert len(rulers.clipped_runs(_pcm(add), sr)) == 0
 
 
+def test_clipped_runs_leave_a_slope_out():
+    """A ramp is not a plateau. Where the highest values of a channel
+    are the successive samples of a slope, their even spacing reads
+    as a quantisation step, three of them lie within two "steps" of
+    the top, and the jump beside them is a fall. No two samples are
+    equal: nothing sits at one level."""
+    def onto(v, bits):
+        return np.rint(v * 2.0 ** (bits - 1)) / 2.0 ** (bits - 1)
+
+    sr = 44100
+    n = np.arange(sr)
+    # a sawtooth whose period is a whole number of samples (441, 882)
+    saws = {hz: 2.0 * ((n * hz) % sr) / sr - 1.0 for hz in (50, 100)}
+    t = np.arange(47000) / 48000
+    decay = np.zeros(48000)
+    decay[1000:] = 0.7 * np.exp(-t / 0.05)      # a hard onset, then down
+    ramp = np.concatenate([np.linspace(0.0, 0.6, 4000), np.zeros(4000)])
+    cases = [("saw 50 Hz", saws[50]), ("saw 100 Hz", saws[100]),
+            ("saw 100 Hz at -20 dBFS", 0.1 * saws[100]),
+            ("saw 100 Hz in float32", (0.1 * saws[100]).astype(
+                np.float32).astype(np.float64)),
+            ("decay", decay), ("decay in 24 bits", onto(decay, 24)),
+            ("decay in float32", decay.astype(np.float32).astype(np.float64)),
+            ("ramp cut dead", ramp), ("ramp in 24 bits", onto(ramp, 24))]
+    from loam.analog import saw
+    cases += [(f"loam.analog.saw({hz})", saw(float(hz), 1.0))
+            for hz in (50, 60, 75, 100)]
+    for name, v in cases:
+        assert not np.any(np.diff(v[v > 0.9 * v.max()]) == 0.0), name
+        # a step is a number at both extremes (the decay's lower one
+        # is digital silence, where float32's grid is finest)
+        assert np.isfinite(rulers._step(v)) and np.isfinite(
+                rulers._step(-v)), name
+        got = rulers.clipped_runs(v, sr)
+        assert len(got) == 0, f"{name}: {got[:3].tolist()}"
+        assert not any(w.startswith("flat") for w in rulers.flags(
+                rulers.card(v, sr))), name
+    # negative control: the step IS read from the slope (2 / 441 for
+    # the saw), and the search within two steps does find the three
+    # samples under the top, with the jump beside them for a fall. It
+    # is the direction of the run that tells it from a plateau
+    v = saws[100]
+    q = rulers._step(v)
+    assert abs(q - 2.0 / 441.0) < 1e-12, f"{q}"
+    tol, depth = rulers._passes(q, None)[0]
+    a, length, fall = rulers._plateaus(v, 3, tol, depth)
+    assert len(a) == 100 and set(length) == {3}, f"{len(a)} {set(length)}"
+    # (the hundredth ramp ends with the clip and has no jump after it)
+    assert fall[:-1].min() > rulers.CLIP_FALL, f"{fall.min()}"
+    assert rulers._slopes(v, a, length, q).all()
+    # ... and with a tolerance of the caller's every run counts, as
+    # documented: the same three samples are a run, top and bottom
+    assert len(rulers.clipped_runs(v, sr, tol=2.5 * q)) == 2 * 99
+    # identity: a plateau is not a slope. A dithered clip's runs are
+    # scattered about one level, up and down, and none is left out;
+    # the same saw with its top CUT flat reads one run a cycle (the
+    # last has no fall beside it: the clip ends there)
+    y = _pcm(0.3 * np.clip(_tone(220.0, 48000), -0.5, 0.5), 16, True)
+    q = rulers._step(y)
+    a, length, _ = rulers._plateaus(y, 3, *rulers._passes(q, None)[0])
+    assert len(a) == 220 and not rulers._slopes(y, a, length, q).any()
+    cut = np.minimum(saws[100], 0.9)
+    got = rulers.clipped_runs(cut, sr)
+    assert len(got) == 99 and set(got[:, 1]) == {24}, f"{got[:3].tolist()}"
+    # the price, stated: a dithered plateau of exactly three samples
+    # comes out in strict order when its outer values fall in order,
+    # 2 * (1/8) * (3/4) * (1/8) of the time, and is then left out
+    assert rulers.CLIP_SLOPE == 0.5
+    rng = np.random.default_rng(1)
+    d = np.rint(rng.random((200000, 3)) - rng.random((200000, 3)))
+    step = np.diff(d, axis=1)
+    rate = float(np.mean(np.all(step > 0, axis=1) | np.all(step < 0, axis=1)))
+    assert abs(rate - 3 / 128) < 0.003, f"{rate}"
+
+
 def test_clipped_runs_identity_channels_and_register():
     sr = 48000
     x = np.clip(_tone(220.0, sr), -0.5, 0.5)
@@ -525,6 +600,42 @@ def test_noise_floor_is_taken_about_the_pauses_own_offset():
     m = int(rulers.FLOOR_BLOCK_S * sr)
     own = 10 * np.log10(np.percentile(np.var(x.reshape(-1, m), axis=1), 10))
     assert own < -68.0, f"{own}"                                    # -69.4
+
+
+def test_noise_floor_register_one_sided_sound():
+    """The register, pinned. The pauses are found by ranking the
+    blocks about the median of their means. A sound that swings ONE
+    way, by more than it varies, and fills most of the blocks makes
+    that median its own mean: the pauses then rank as loud, and the
+    reading is the sound's level. It takes all three: with the same
+    sound in under half the blocks, or with its mean removed (which
+    is how a microphone delivers it), the floor is read."""
+    sr = 48000
+    t = np.arange(2 * sr) / sr
+    floor = np.asarray(_white(sr, 2.0, 0, -70.0))
+    pulses = 0.3 * np.abs(np.sin(2 * np.pi * 150 * t)) ** 4
+    # one-sided, and its mean (0.1125) over its own deviation (0.109)
+    assert pulses.mean() > pulses.std() > 0.1, \
+        f"{pulses.mean()} {pulses.std()}"
+    seen = {}
+    for name, sound, busy in (
+            ("one-sided, 70 % busy", pulses, 0.7),
+            ("one-sided, 45 % busy", pulses, 0.45),
+            ("mean removed, 70 % busy", pulses - pulses.mean(), 0.7),
+            ("half-wave 200 Hz, 70 % busy",
+                0.3 * np.maximum(np.sin(2 * np.pi * 200 * t), 0.0), 0.7)):
+        on = (t % 1.0) < busy
+        seen[name] = rulers.noise_floor_db(sound * on + floor, sr)
+    print("  " + ", ".join(f"{k}: {v:.2f}" for k, v in seen.items()))
+    for name in list(seen)[1:]:
+        assert abs(seen[name] + 70.0) < 0.5, f"{name}: {seen[name]}"
+    # the limit: 30 % of this clip is clean pause at -70 dBFS
+    assert seen["one-sided, 70 % busy"] > -25.0, f"{seen}"         # -19.2
+    # flags() does not turn that into a warning: a floor within 20 dB
+    # of the level is "no pause found"
+    x = pulses * ((t % 1.0) < 0.7) + floor
+    got = rulers.flags(rulers.card(x, sr))
+    assert not any(w.startswith("floor") for w in got), f"{got}"
 
 
 def test_noise_floor_block_fits_between_two_words():
@@ -959,6 +1070,49 @@ def test_flags_limits_sit_where_they_are_stated():
     assert got == "offset: dc at -48.0 dBFS (above -50)", got
 
 
+def test_peak_flag_allows_for_a_levelled_file():
+    """loud.normalize and loud.limit stop at -1 dBTP by default, the
+    limit of the peak warning. What they return, and a PCM file of
+    it, must not be reported as having no headroom: the gain stops
+    just under the ceiling, and the warning allows for what rounding
+    to a file's own step adds."""
+    sr = 48000
+    t = np.arange(sr) / sr
+    assert rulers.WARN_PEAK_DB == -1.0 and rulers.WARN_PEAK_SLACK_DB == 0.01
+    most = -np.inf
+    with tempfile.TemporaryDirectory() as d:
+        for seed in range(6):
+            rng = np.random.default_rng(seed)
+            x = (0.1 * rng.standard_normal(sr)
+                    * np.abs(np.sin(2 * np.pi * 1.3 * t))
+                    + 0.05 * np.sin(2 * np.pi * 220 * t))
+            for limit, target in ((False, -3.0), (True, -6.0)):
+                y, rep = loud.normalize(x, sr, target, mode="short",
+                        limit=limit)
+                assert rep["limited_by_peak"], f"{seed} {limit}: {rep}"
+                c = rulers.card(y, sr)
+                assert c["true_peak_db"] <= -1.0, f"{c['true_peak_db']!r}"
+                assert rulers.flags(c) == [], f"{seed}: {rulers.flags(c)}"
+                for bits, dither in ((16, False), (16, True), (24, False)):
+                    p = Path(d) / "level.wav"
+                    files.write(p, y, sr, bits=bits, dither=dither, seed=seed)
+                    got = rulers.info(p)
+                    most = max(most, got["true_peak_db"] + 1.0)
+                    assert got["warnings"] == [], \
+                        f"{seed} {limit} {bits} {dither}: {got['warnings']}"
+    print(f"  levelled to -1 dBTP and written as PCM: at most {most:+.6f} "
+            "dB over")
+    # the rounding of a 16-bit file moves a true peak by a few
+    # ten-thousandths of a decibel, a thirtieth of the slack ...
+    assert 0.0 < most < 0.001, f"{most}"
+    # ... and the slack is far under the limit's own resolution: a
+    # take 0.02 dB over still raises the warning
+    clean = rulers.card(np.asarray(_take(sr)), sr)
+    got = rulers.flags(dict(clean, true_peak_db=-0.98))
+    assert got == ["peak: true peak -0.98 dBTP is above -1"], f"{got}"
+    assert rulers.flags(dict(clean, true_peak_db=-0.9999)) == []
+
+
 def test_floor_flag_needs_a_pause():
     """noise_floor_db is only an upper bound where there is no pause,
     so a floor within 20 dB of the loudest 125 ms raises nothing: that
@@ -1195,6 +1349,61 @@ def test_cli_level_reaches_the_target_or_says_it_did_not():
         assert loud.true_peak_db(y, sr) <= -1.0 + 0.05
 
 
+def _hushed(sr: int = 48000) -> np.ndarray:
+    """A quiet take whose pauses lie just under the absolute gate: a
+    burst, a longer one 13 dB down, then a second of room at -78 dBFS
+    (about -71 LUFS as a mono file is played). Any gain over a
+    decibel carries the room across -70 LUFS."""
+    x = np.zeros(2 * sr)
+    one = np.asarray(_band(sr, 60.0, sr, secs=0.25, seed=1))
+    two = np.asarray(_band(sr, 60.0, sr, secs=0.5, seed=2))
+    x[4800:4800 + len(one)] = one
+    x[24000:24000 + len(two)] = 10 ** (-13 / 20) * two
+    return 0.03 * x + np.asarray(_white(sr, 2.0, 0, -78.0))
+
+
+def test_cli_level_says_what_held_it_when_it_was_not_the_peak():
+    """A take levelled up across the -70 LUFS gate is met by a gain
+    larger than target - measured, with the ceiling nowhere near; and
+    when a target is missed without the ceiling in the way, the
+    message does not blame the ceiling or offer --limit."""
+    sr = 48000
+    x = _hushed(sr)
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "hush.wav"
+        files.write(src, x, sr, bits=24)
+        back = files.read(src)[0]
+        before = loud.integrated(back, sr)
+        # negative control: the one gain target - measured reads 0.4
+        # under, four times what the command line calls a miss
+        plain = loud.integrated(files.gain_db(back, -26.0 - before), sr)
+        assert -26.0 - plain > 0.3, f"{plain}"                     # 0.43
+        for extra in ((), ("--limit",)):
+            code, out, err = _run("level", src, "--to", "-26", "--out",
+                    Path(d) / "up.wav", "--force", "--json", *extra)
+            assert code == 0 and err == "", f"{extra}: {code} {err}"
+            rep = json.loads(out)
+            assert abs(rep["shortfall"]) < 0.05, f"{rep}"
+            assert not rep["limited_by_peak"] and rep["peak_db"] < -6.0
+            assert rep["gain_db"] > -26.0 - before + 0.3, f"{rep}"
+            y, _ = files.read(Path(d) / "up.wav")
+            assert abs(loud.integrated(y, sr) + 26.0) < 0.05
+        # a target under the gate has no reading to reach. The ceiling
+        # is 50 dB away: neither message about it may be printed
+        for extra in ((), ("--limit",)):
+            code, out, err = _run("level", src, "--to", "-80", "--out",
+                    Path(d) / "down.wav", "--force", *extra)
+            assert code == 3, f"{extra}: {code} {out} {err}"
+            assert "the reading did not follow the gain" in err, err
+            assert "-70 LUFS gate" in err, err
+            assert "peak ceiling" not in err and "limiter" not in err, err
+            assert "--limit" not in err and _no_path(out + err, d), err
+        # the control: the same command on a ruler with no gate lands
+        code, out, err = _run("level", src, "--to", "-80", "--mode",
+                "short", "--out", Path(d) / "down.wav", "--force")
+        assert code == 0 and err == "", f"{code} {err}"
+
+
 def test_cli_level_keeps_the_sources_depth():
     """16-bit in, 16-bit out; float in, float out; anything the writer
     has no depth for, 24."""
@@ -1382,6 +1591,72 @@ def test_cli_goes_on_after_a_file_it_cannot_take():
         assert len(so.getvalue().splitlines()) == 3, so.getvalue()
 
 
+def test_cli_reports_an_error_whatever_the_file_is_called():
+    """The code that words an error must not raise one. A name that
+    begins with a tilde is not a user's home, a chain of symlinks
+    that never ends has no resolved form, and a name that is not
+    UTF-8 cannot be printed as it stands: each costs its own row, as
+    any bad file does, and the rest are still read."""
+    from loam.mic import __main__ as cli
+    sr = 48000
+    x = np.asarray(_take(sr))[:sr]
+    with tempfile.TemporaryDirectory() as d:
+        files.write(Path(d) / "good.wav", x, sr)
+        files.write(Path(d) / "~good.wav", x, sr)
+        want = files.sha12(files.read(Path(d) / "good.wav")[0])
+        (Path(d) / "~bad.wav").write_bytes(b"RIFF\x04\x00\x00\x00WAVE")
+        os.symlink("loopB", Path(d) / "loopA")
+        os.symlink("loopA", Path(d) / "loopB")
+        for bad, said in (("~bad.wav", "WAVE file without"),
+                ("./~bad.wav", "WAVE file without"),
+                ("loopA", "Too many levels of symbolic links")):
+            for order in ((bad, "good.wav"), ("good.wav", bad)):
+                code, out, err = _run("info", *order, cwd=d)
+                assert "Traceback" not in err, f"{order}: {err}"
+                assert code == 1, f"{order}: {code} {err}"
+                assert err.startswith(f"loam.mic: {Path(bad).name}: {said}"), \
+                    err
+                assert want in out and _no_path(out + err, d), f"{out} {err}"
+        # a readable file of such a name is just a file
+        code, out, err = _run("info", "~good.wav", "--names", cwd=d)
+        assert code == 0 and "~good.wav" in out, f"{code} {out} {err}"
+        # ... and so is an output of such a name: it is written here,
+        # not looked up as somebody's home directory
+        code, out, err = _run("level", "good.wav", "--to", "-30", "--out",
+                "~out.wav", cwd=d)
+        assert code == 0 and (Path(d) / "~out.wav").is_file(), f"{code} {err}"
+        (Path(d) / "out").mkdir()
+        os.symlink("b", Path(d) / "out" / "a")
+        os.symlink("a", Path(d) / "out" / "b")
+        code, out, err = _run("level", "good.wav", "--to", "-30", "--out",
+                "out/a/x.wav", cwd=d)
+        assert code == 1 and "Traceback" not in err, f"{code} {err}"
+        assert err.strip() == ("loam.mic: x.wav: Too many levels of "
+                "symbolic links"), err
+        # the spellings a message is searched for never raise
+        for arg in ("~bad.wav", "loopA", "out/a/x.wav", "~"):
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                got = cli._why(ValueError(f"cannot read {arg}"), arg)
+            finally:
+                os.chdir(old)
+            assert got == f"cannot read {Path(arg).name}", got
+        # a name that is not UTF-8 (where the file system allows one)
+        odd = os.fsencode(d) + b"/g\xe9.wav"
+        try:
+            shutil.copyfile(Path(d) / "good.wav", odd)
+        except OSError:
+            return
+        for extra in ((), ("--json",)):
+            code, out, err = _run("info", os.fsdecode(odd), "--names", *extra)
+            assert code == 0 and "Traceback" not in err, f"{code} {err}"
+            name = (json.loads(out)[0]["file"] if extra
+                    else out.splitlines()[1].split()[0])
+            assert name == "g\ufffd.wav", out
+        assert cli._label(os.fsdecode(odd)) == "g\ufffd.wav"
+
+
 def test_cli_errors_carry_no_directory():
     """Two lines of defence. files._run scrubs what ffmpeg says about a
     file it cannot read; the command line scrubs whatever message
@@ -1408,6 +1683,21 @@ def test_cli_errors_carry_no_directory():
         assert code == 1 and out == "", f"{code} {out}"
         assert err.startswith("loam.mic: take.m4a: "), err
         assert MARK not in err and _no_path(err, d), err
+        # a directory whose name is not UTF-8 (where the file system
+        # allows one): ffmpeg prints its bytes as they are, and a
+        # message decoded before it is searched no longer holds them
+        odd = os.fsencode(sub) + b"/caf\xe9_dir"
+        try:
+            os.mkdir(odd)
+        except OSError:
+            return
+        (Path(os.fsdecode(odd)) / "plain.mp3").write_bytes(
+                bytes(range(256)) * 20)
+        code, out, err = _run("info", os.fsdecode(odd) + "/plain.mp3")
+        assert code == 1 and out == "", f"{code} {out}"
+        assert err.startswith("loam.mic: plain.mp3: "), err
+        assert MARK not in err and "_dir" not in err, err
+        assert _no_path(err, d), err
 
 
 # ---------------------------------------------------------------- runner

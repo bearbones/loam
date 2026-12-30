@@ -33,12 +33,15 @@ stages are in issue #3; the reference is `docs/recorded-audio.md`.
   shorter than a frame; `write_wav` raises on anything that is not a finite
   `(n, 2)` array instead of writing a mono buffer as a half-length file an
   octave up; `ruler.centroid_hz` takes `sr`.
-- **Evidence**: `python3 -m pytest -q tools/test_mic_*.py` passes 156 (142
-  with 14 skips when ffmpeg is hidden); `dev_smoke.py` 123 checks, 0
+- **Evidence**: `python3 -m pytest -q tools/test_mic_*.py` passes 169 (153
+  with 16 skips when ffmpeg is hidden); `dev_smoke.py` 123 checks, 0
   failures; `experiments/e100_loudness_oracle.py` agrees with ffmpeg's
   `ebur128` and closed forms on 28 readings. Three adversarial reviews
-  raised 46 findings, all fixed; 79 single mutations of the wing are each
-  caught by a named test. WAV read and write matched libsndfile exactly in
+  raised 46 findings, all fixed; 79 single mutations of the wing were each
+  caught by a named test. A last review of the fixed code confirmed 21
+  more defects (a path-guard hole, playlists read as sound, a gain that
+  missed its target near the -70 LUFS gate, false flat tops on ramps):
+  20 are fixed with a test each and one is documented as a limit. WAV read and write matched libsndfile exactly in
   a scratch cross-check.
 - **Known limits** are listed in the reference: integrated loudness is
   undefined under 400 ms, the phone profiles are generic until a real phone
