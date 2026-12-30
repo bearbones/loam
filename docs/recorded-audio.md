@@ -45,6 +45,11 @@ write("render/take_level.wav", y, sr, bits=24)
   name says.
 - **Profile**: one entry of `loud.PROFILES`: a model of a small speaker and
   the ruler read through it.
+- **Set**: the clips that are levelled together by one gain, such as the
+  lines of one voice from one session (`loud.session_loud`,
+  `loud.session_gain`).
+- **Active**: the part of a clip that is sound and not the silence round
+  it, as `loud.active_loud` finds it.
 - **Speech-like signal**: the tests' synthetic stand-in for a voice, a
   gliding harmonic source through three resonances cut into syllables and
   pauses (`_talk` in `tools/test_mic_loud.py`).
@@ -64,8 +69,9 @@ The wing follows loam's existing rules with these differences.
    ring, a pad) extends the array.
 3. **No hidden gain.** Nothing peak-normalises. Level changes only through
    `gain_db`, `loud.normalize` or `loud.limit`, each of which states the gain
-   it applies. `write` and `encode` raise on samples beyond full scale unless
-   the caller passes `over="limit"` or `over="allow"`.
+   it applies. `loud.session_gain` computes a gain for a set of clips and
+   applies none. `write` and `encode` raise on samples beyond full scale
+   unless the caller passes `over="limit"` or `over="allow"`.
 4. **Channels are explicit.** Signals are float64 at nominal full scale
    1.0, `(n,)` for one channel and `(n, ch)` for more. No function mixes
    channels down on its own: `to_mono`, or `read(..., mono=True)`, is always
@@ -232,7 +238,8 @@ judging them, plus `MissingBackend`:
     files  loud  rulers
 
 Measures and level changes are reached through their module (`loud.integrated`,
-`loud.limit`, `loud.normalize`, `rulers.card`, `rulers.info`), because several
+`loud.active_loud`, `loud.session_gain`, `loud.limit`, `loud.normalize`,
+`rulers.card`, `rulers.info`), because several
 of their names are only clear with the module name in front
 (measured: `test_package_exports`).
 
@@ -262,8 +269,8 @@ the division to apply, because read as it stands such a buffer would measure
 | `to_mono(x, how="mean")` | `(n,)` | `"mean"`, `"left"`, `"right"`, or `"mid"` ((L + R) / 2 of the first two channels). No make-up gain. |
 | `gain_db(x, db)` | array | Scales by `10 ** (db / 20)`. |
 | `condition(x, sr, dc=True, trim_db=None, pad_s=0.0, fade_in_s=0.003, fade_out_s=0.01)` | array | In order: subtract each channel's offset (the Hann-weighted mean over the whole input, the estimate `rulers.dc_offset` reads); trim to the first and last sample within `trim_db` (negative dB) of the peak; raised-cosine fades (first and last sample exactly 0.0); pad both ends with `pad_s` of silence. Length: trimmed length plus two pads. |
-| `encode(path_out, x, sr, codec="mp3", kbit=None, to_sr=None, over="raise")` | `dict(secs, bytes, codec, kbit, sr, delay_s, frames, sha12)` | mp3 (libmp3lame) or Ogg Vorbis (`codec="vorbis"`) through a temporary file. `secs` is the duration of the source, `len(x) / sr`. `delay_s` is measured by decoding the file just written. `kbit` is the bitrate of the whole file in kbit/s; `None` picks 96 per channel for mp3 and, for Vorbis, 80 per channel from 16 kHz up and 40 below. An mp3 states one of fourteen bitrates set by its rate (8 to 64 kbit/s at 8 to 12 kHz, 8 to 160 at 16 to 24 kHz, 32 to 320 from 32 kHz): a request is moved to the nearest of them and the report's `kbit` is the one the file holds. A Vorbis target libvorbis does not take at that rate raises `ValueError`. `to_sr` resamples with `resample`; ffmpeg is never asked to. An mp3 at a rate other than 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz raises. |
-| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length, for a clip of any length. Any stage may be `None`. Intended for building test controls that resemble a phone recording. |
+| `encode(path_out, x, sr, codec="mp3", kbit=None, to_sr=None, over="raise")` | `dict(secs, bytes, codec, kbit, sr, delay_s, frames, sha12, peak_db)` | mp3 (libmp3lame) or Ogg Vorbis (`codec="vorbis"`) through a temporary file. `secs` is the duration of the source, `len(x) / sr`. `delay_s` is measured by decoding the file just written, and `peak_db` is the true peak of that decode in dBTP, over all channels: the peak of the file as delivered, which is where a peak ceiling is checked (see `encode` under File and rate transforms). `kbit` is the bitrate of the whole file in kbit/s; `None` picks 96 per channel for mp3 and, for Vorbis, 80 per channel from 16 kHz up and 40 below. An mp3 states one of fourteen bitrates set by its rate (8 to 64 kbit/s at 8 to 12 kHz, 8 to 160 at 16 to 24 kHz, 32 to 320 from 32 kHz): a request is moved to the nearest of them and the report's `kbit` is the one the file holds. A Vorbis target libvorbis does not take at that rate raises `ValueError`. `to_sr` resamples with `resample`; ffmpeg is never asked to. An mp3 at a rate other than 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz raises. |
+| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length, for a clip of any length. Any stage may be `None`. Models the capture side, a sound recorded by a phone, for building test controls that resemble such a recording. It does not model a phone's speaker: playback through a small speaker is what `loud.PROFILES` models. |
 | `sha12(x)` | `str` | 12 hex digits of SHA-256 over the channel count and the samples as little-endian float64. `(n,)` and `(n, 1)` hash alike; `-0.0` hashes as `0.0`. |
 | `guard_out(path)` | `Path` | The resolved path, or `PermissionError` (see Privacy). Creates nothing. |
 | `need(tool="ffmpeg", encoder=None)` | `str` | Path of the binary, or `MissingBackend`; with `encoder`, also checks that the build offers it. |
@@ -293,13 +300,19 @@ lower, which is the standard's reading of a one-channel programme. Stereo is
 | `momentary_max(x, sr, mono_as="dual", hop_s=0.01)` | LUFS | The loudest 400 ms, sliding in `hop_s` steps; the window is 400 ms whatever the step. A clip under 400 ms is zero-padded to one block. |
 | `short_loud(x, sr, window_s=0.125, mono_as="dual")` | LUFS | Maximum of K-weighted power through a one-pole smoother with time constant `window_s`. |
 | `event_energy(x, sr, mono_as="dual")` | LUFS | K-weighted energy of the whole clip referred to one second. |
+| `active_loud(x, sr, rel_db=30.0, frame_s=0.010, mono_as="dual")` | LUFS | K-weighted mean square over the active part of the clip: the samples whose own frame (`frame_s` of power centred on the sample) is within `rel_db` of the loudest such frame. `-inf` for silence. |
+| `session_loud(clips, sr, rel_db=30.0, mono_as="dual")` | LUFS | `clips` is a list of signals, all at the one rate `sr`. The active part of each, joined without the silence and read as `integrated` reads. `NaN` when the set holds under 400 ms of sound. |
+| `session_gain(clips, sr, target=-20.0, peak_db=-1.0, rel_db=30.0, mono_as="dual")` | `(gain_db, report)` | The one gain that brings the set to `target` on `session_loud`, held at the true-peak ceiling of the highest clip. Applies nothing: the caller passes the gain to `gain_db` for each clip. `report = dict(target, measured, gain_db, achieved, peak_db, limited_by_peak, shortfall, rel_db, secs, short, clips)`; `secs` is the sound in the set with the silence left out, `short` is true under 3 s of it, and `clips` holds one `dict(sha12, secs, active, offset, peak_db)` per clip in the order given, `offset` being the clip's `active_loud` less the set's reading. Raises when the set has no reading. |
 | `true_peak_db(x, sr, factor=None)` | dBTP | Peak of the oversampled waveform over all channels. `factor` defaults to the smallest even factor that reaches 192 kHz. |
 | `small_speaker_loud(x, sr, profile="phone_line", mono_as="dual")` | dB | Loudness through a model of a small speaker. `profile` is a name in `PROFILES` or a dict in the same form. |
 | `small_speaker_loss_db(x, sr, profile="laptop_220", mono_as="dual")` | dB | The profile's reading through its speaker minus the same ruler without it. Negative means fainter; `NaN` for silence. |
 | `limit(x, sr, ceiling_dbtp=-1.0, lookahead_s=0.005, hold_s=0.01)` | array | Look-ahead true-peak limiter. Same shape and length, no delay. A look-ahead under 1 ms is taken as 1 ms. |
-| `normalize(x, sr, target, peak_db=-1.0, mode="integrated", limit=False, mono_as="dual", profile="phone_line")` | `(y, report)` | One gain to reach `target` on the ruler named by `mode` (`"integrated"`, `"short"`, `"speaker"`). The gain is checked on the ruler and corrected (at most six rounds) where the reading does not move by the gain given. Without `limit`, the gain stops at the true-peak ceiling and the report states the shortfall. With `limit=True` the gain is followed by `limit()` and raised to make up what the limiter took back, within bounds (see its entry below). `report = dict(mode, target, measured, gain_db, achieved, peak_db, limited_by_peak, reduction_db, shortfall, short)`; `shortfall` is `target - achieved`. `short` is true for a clip under 3 s, in every mode: under that length an `"integrated"` reading rests on few blocks and `"short"` is the better ruler. Raises when the clip has no reading in that mode or the target is not a finite number. |
+| `normalize(x, sr, target, peak_db=-1.0, mode="integrated", limit=False, mono_as="dual", profile="phone_line")` | `(y, report)` | One gain to reach `target` on the ruler named by `mode` (`"integrated"`, `"short"`, `"active"`, which is `active_loud` at its default threshold, or `"speaker"`). The gain is checked on the ruler and corrected (at most six rounds) where the reading does not move by the gain given. Without `limit`, the gain stops at the true-peak ceiling and the report states the shortfall. With `limit=True` the gain is followed by `limit()` and raised to make up what the limiter took back, within bounds (see its entry below). `report = dict(mode, target, measured, gain_db, achieved, peak_db, limited_by_peak, reduction_db, shortfall, short)`; `shortfall` is `target - achieved`. `short` is true for a clip under 3 s, in every mode: under that length an `"integrated"` reading rests on few blocks and `"short"` is the better ruler. Raises when the clip has no reading in that mode or the target is not a finite number. |
 
 `PROFILES` holds three small-speaker measures. They do not share a scale.
+They model playback, a sound leaving a small speaker; `files.phone_channel`
+models capture, a sound recorded by a phone, and neither stands in for the
+other.
 Each entry is a dict; `phone_line` in full:
 
     dict(measure="gated", sr=48000, hp=(4, 400.0), lp=(1, 9000.0),
@@ -363,7 +376,8 @@ by the container.
     python3 -m loam.mic info FILE... [--json] [--names]
             [--mono-as dual|single]
     python3 -m loam.mic level FILE --to LUFS --out PATH
-            [--mode integrated|short|speaker] [--profile NAME] [--peak DB]
+            [--mode integrated|short|active|speaker] [--profile NAME]
+            [--peak DB]
             [--limit] [--bits 16|24|32] [--force] [--json] [--names]
             [--mono-as dual|single]
 
@@ -421,7 +435,7 @@ conditions under which the reading means what its name says.
 | `resample` | A 1 kHz tone keeps its level within 0.001 dB with residual under -100 dB; an impulse at sample 480 of 48 kHz lands at 441 of 44.1 kHz (`test_resample_keeps_tone_time_and_shape`) | scipy's default filter: round trip nulls only to -53.8 dB and leaves the 13 kHz fold at -18.5 dB (`test_resample_round_trip_null`, `test_resample_rejects_the_fold`) | The same rate returns equal samples; 48 → 44.1 → 48 kHz nulls to -147.3 dB under 18 kHz |
 | `warp` | 1 kHz at speed 1.5 reads 1.5 kHz at +0.00012 dB, everything else -104.2 dB down, length 32 000 (`test_warp_known_pitch_and_length`) | A linear-interpolating read head folds at 0.0 dB and images at -15.3 dB where the sinc gives -102.9 and -104.3 dB (`test_warp_does_not_fold_or_image`) | Speed 1.0 returns the input sample for sample, because every whole step of the kernel table but the centre is exactly zero, where `np.sinc` of a whole number is about 4e-17; a speed of 1 + 1e-9 does not (`test_warp_identity`) |
 | `condition` | An offset of 0.1 under noise is read and removed as one constant; fades have the stated shape and exact zero ends (`test_condition_identity_and_dc`, `test_condition_fades_trim_and_pad`) | A plain mean reads a clean 50 Hz tone cut mid-cycle as an offset at -37.9 dBFS; the Hann mean reads -81.7 dBFS (`test_condition_adds_no_offset_to_a_cut_tone`) | `dc=False` with no fades returns equal samples |
-| `encode` | mp3 at 96 kbit/s and Vorbis at 80 kbit/s decode with correlation 0.9941 and 0.9909 against the source; `secs` equals `len(x) / sr` (`test_encode_mp3_and_vorbis`). The reported `kbit` is the bitrate the mp3's frame header states, for sixteen combinations of rate, channels and request: a stereo default is 64 kbit/s at 8 kHz, 160 at 16 kHz and 192 at 32 kHz. Vorbis encodes at its default at 8, 11.025, 12, 16 and 22.05 kHz, mono and stereo (`test_encode_reports_the_bitrate_the_file_holds`) | An unrelated signal correlates under 0.9; a file tagged the ordinary way fails the tag scanner (`test_encode_writes_no_tags`). An 8 kHz stereo mp3 asked for 192 kbit/s is under 0.4 of the size that figure states; Vorbis asked for 80 kbit/s mono at 8 kHz raises | Decoded length equals the source length; delay 0.0 s (`test_mp3_header_carries_the_delay`) |
+| `encode` | mp3 at 96 kbit/s and Vorbis at 80 kbit/s decode with correlation 0.9941 and 0.9909 against the source; `secs` equals `len(x) / sr` (`test_encode_mp3_and_vorbis`). The reported `kbit` is the bitrate the mp3's frame header states, for sixteen combinations of rate, channels and request: a stereo default is 64 kbit/s at 8 kHz, 160 at 16 kHz and 192 at 32 kHz. Vorbis encodes at its default at 8, 11.025, 12, 16 and 22.05 kHz, mono and stereo (`test_encode_reports_the_bitrate_the_file_holds`). `peak_db`: white noise limited to -1.00 dBTP decodes at +0.12 and +0.58 dBTP from mp3 at 64 and 96 kbit/s and at +0.49 from Vorbis at 80; a tone written at +1.58 dBTP comes back over full scale, the decode being float and unclipped (`test_encode_reports_the_peak_of_its_own_decode`) | An unrelated signal correlates under 0.9; a file tagged the ordinary way fails the tag scanner (`test_encode_writes_no_tags`). An 8 kHz stereo mp3 asked for 192 kbit/s is under 0.4 of the size that figure states; Vorbis asked for 80 kbit/s mono at 8 kHz raises. A steady tone at -1.00 dBTP decodes at -1.44 dBTP from mp3 and -0.82 from Vorbis and does not fail the check the limited noise fails (a decode more than 0.5 dB over the master's ceiling) | Decoded length equals the source length; delay 0.0 s (`test_mp3_header_carries_the_delay`); `peak_db` is `true_peak_db` of the file read back, to the last bit |
 | `phone_channel` | Filter gains: 50 Hz -30.68 dB, 120 Hz -6.02, 1 kHz -0.00, 7.2 kHz -6.02, 12 kHz -46.89 (`test_phone_channel_filters`) | The raw AAC decode is 1024 samples late and 1434 samples longer than the input | Lag 0 and equal length after compensation at 44.1, 16 and 20 kHz (`test_phone_channel_codec_round_trip`); clips of 0 to 17 samples come back at their length, and from 16 samples up the filters are scipy's `sosfiltfilt` at its default padding, sample for sample (`test_phone_channel_filters`) |
 
 Register of `resample`: flat to 0.45 of the lower rate; the band from 0.90 to
@@ -432,6 +446,50 @@ speed above it); from 0.8 to 1.2 of the cutoff is transition, where a tone at
 down; beyond 1.2 of the cutoff the worst fold is -91.0 dB (measured:
 `test_warp_does_not_fold_or_image`). `warp` is suited to effects; `resample`
 is the tool for a clean fixed ratio.
+
+Register of `encode`'s `peak_db`: a lossy coder keeps the spectrum of a
+sound and not its waveform, so the peaks of the decode are not the peaks of
+the master. A master that a limiter has pressed against its ceiling comes
+back over it, by 1.1 to 1.6 dB in the three encodes above, while a steady
+tone comes back 0.44 dB under its level from mp3 and 0.18 dB over it from
+Vorbis. The ceiling of a delivery file is therefore checked on `peak_db`,
+and the headroom the master needs is whatever brings that figure under the
+ceiling. The figure is the peak ffmpeg's decoder returns at the file's own
+rate; it is not clipped at full scale.
+
+### Which ruler for which sound
+
+Each level ruler has a register, and a sound is levelled on the ruler whose
+register holds it.
+
+| Material | Level ruler | What the ruler is for |
+| --- | --- | --- |
+| Lines of 3 s or more, beds, loops | `integrated`, per clip | Programme loudness. Under 3 s it rests on few blocks and counts the pauses of the clip with the sound. |
+| Barks, syllables, lines under 3 s | `session_gain` for the set, one voice from one session; `active_loud` per clip (the report's `offset`) to find a clip that stands apart | One gain for the set keeps the lines' levels against each other; a ruler read per line follows the loudest syllable of that line. |
+| Effects longer than about 50 ms | `short_loud` | The level of the loudest 125 ms, wherever the sound sits in the file. |
+| Clicks shorter than about 50 ms | `event_energy` | Energy, which is how sounds that short are ranked by the ear (see Theory). |
+| Every asset | `true_peak_db`, at most -1 dBTP, read on the decoded delivery file (`encode`'s `peak_db`) | Headroom is judged on the waveform a player reproduces. |
+
+On clicks of 1 to 50 ms `short_loud` reads a near-constant 8.0 to 9.0 dB
+over `event_energy`: 8.19 to 9.02 dB over tone bursts at 200 Hz, 1 kHz and
+4 kHz, noise bursts and decaying tones, and 8.01 dB for 2 ms of 200 Hz, a
+one-sided pulse that the K-weighting high-pass spreads in time. Eight such
+clicks set 1.5 dB apart in energy come out in the same order on both
+rulers, so below 50 ms the choice between them does not change a ranking.
+Past 50 ms the offset is no longer constant (7.43, 6.03 and 0.97 dB at 100,
+200 and 800 ms), and an 800 ms tone holding 0.5 dB more energy than the
+loudest of those clicks is first of the nine on `event_energy` and sixth on
+`short_loud` (measured:
+`test_short_loud_and_event_energy_rank_clicks_alike`).
+
+A target belongs to the ruler it is read on and to the thing it is a target
+for. `session_gain`'s default of -20 LUFS is an anchor for the lines of one
+voice: a level for them to sit at before a mix is made. A programme
+loudness target such as the -23 LUFS of EBU R 128 describes a whole
+programme or mix, minutes of everything playing together (literature: EBU
+R 128). No function in the wing normalises an asset to a whole-mix target,
+and a single asset levelled to such a figure is not thereby at the level of
+a mix.
 
 ### `loud.integrated`
 
@@ -516,6 +574,85 @@ is the tool for a clean fixed ratio.
   `test_integrated_misleads_on_a_short_sound`).
 - **Register**: comparing events shorter than about 50 ms with each other.
   Not for beds or lines.
+
+### `loud.active_loud`
+
+- **Reads**: the K-weighted level, LUFS, of the active part of a clip: the
+  samples whose own 10 ms frame is within `rel_db` (30 dB) of the loudest
+  such frame. There is one frame per sample, centred on it, and the clip is
+  measured as it sits in silence.
+- **Known answer**: 6 s of pink noise and 2 s of a 997 Hz tone read 0.016
+  and 0.022 dB under their plain K-weighted level; the half frame beyond
+  each end of the sound is counted with it.
+- **Negative control**: with a 100 ms burst under four paddings
+  `integrated` moves 1.06 LU and the plain K-weighted mean 5.61 dB. With
+  the same threshold on a grid of whole 10 ms frames, a 20 ms burst moved
+  in 1 ms steps reads 1.76 dB apart.
+- **Identity**: the four paddings and the clip cut tight read the same
+  within 1e-9 dB, and so do the ten starts of the 20 ms burst; a gain of
+  -40, +6 or +17.3 dB moves the reading by that gain within 1e-9 dB; an
+  anti-phase stereo pair reads as the mono clip (measured:
+  `test_active_loud_reads_the_sound_not_the_padding`).
+- **Register**: sounds from about 100 ms up, read with their threshold
+  stated beside the figure. The part-filled frames at the two edges of a
+  sound count as sound, so a burst of `T` seconds reads about
+  `10 log10(T / (T + frame_s))` under its level: 0.05 dB at 800 ms, 0.21 at
+  200 ms, 0.43 at 100 ms, 0.84 at 50 ms, 1.93 at 20 ms and 3.42 at 10 ms
+  (`short_loud` reads the 100 ms burst 2.63 dB and the 20 ms one 8.57 dB
+  low). A decaying sound has no edge, and the threshold decides how much of
+  its tail is averaged in: an exponential decay reads
+  `10 log10((1 - 10^(-rel_db / 10)) / rel_db)` plus a constant, which is
+  2.21 dB lower at 50 dB than at 30 (closed form); tones and noise falling
+  60 dB in 0.1 to 2 s read 1.93 to 2.20 dB lower at 50 dB and 1.33 to
+  1.80 dB higher at 20. A speech-like line of 1.75 s, which has edges,
+  reads 0.19 dB lower at 50 dB and 0.50 dB higher at 20; with 5 ms frames
+  it reads 0.15 dB higher and with 20 ms frames 0.17 dB lower (measured:
+  `test_active_loud_register`).
+
+### `loud.session_loud`, `loud.session_gain`
+
+- **Reads**: the loudness of a set of clips as one programme, LUFS: the
+  active part of each clip (by that clip's own loudest frame), joined end
+  to end, through the blocks and gates of `integrated`. `session_gain`
+  returns the distance from that reading to a target as one gain, held at
+  the true-peak ceiling, and applies nothing.
+- **One rate for the set**: `sr` is the rate of every clip. A clip at
+  another rate is resampled by the caller with `files.resample`; an array
+  carries no rate, so a clip passed at the wrong one is read as a different
+  sound and is not detected. Ten speech-like lines brought to 24 and
+  44.1 kHz read within 0.003 LU of their 48 kHz reading, and at 16 kHz
+  0.017 LU under it, where the band from 7.2 to 8 kHz lies in the
+  resampler's transition. Mono and stereo clips may share a set. An array in place of
+  the list, an empty list and a list of rates raise.
+- **Known answer**: ten speech-like lines of 0.9 to 2.43 s, each at -30.0
+  on `active_loud`, read -29.99 as a set (measured:
+  `test_session_loud_reads_the_set`). The gain `session_gain` returns for
+  the same lines at their own levels, applied to each with `gain_db`,
+  brings the set to -20 LUFS within 1e-9 dB. With one line of the ten
+  turned up 8 dB the set reads 1.64 dB higher and that line's `offset`
+  rises 6.36 dB, 8.00 dB against every other line's (measured:
+  `test_session_gain_is_one_gain`).
+- **Negative control**: read one at a time on `integrated`, the ten lines
+  at one active level are 3.82 LU apart, because each reading counts the
+  pauses of its own line. A ruler read per line follows the loudest part
+  of the line: with the loudest syllable of a 2.43 s line raised 6 dB,
+  `short_loud` reads 5.51 dB more and `active_loud` 2.05 dB more, where the
+  set's reading moves 0.42 dB and the line's `offset` 1.63 dB.
+- **Identity**: silence round any clip, a duplicated channel, and stereo
+  beside mono clips change nothing (1e-9 dB); a gain on every clip moves
+  the reading by that gain; a set already at its target gets a gain of
+  exactly 0.0; six copies of one line each read an `offset` within 0.03 dB
+  of zero; the clips handed to `session_gain` are not changed.
+- **The ceiling**: asked for more than the highest true peak allows, the
+  gain stops 1e-8 dB under `peak_db`, `limited_by_peak` is true and
+  `shortfall` states what is missing (measured:
+  `test_session_gain_is_one_gain`).
+- **Register**: sets holding 400 ms of sound or more between them; under
+  3 s of it the report sets `short`. The order of the clips moves the
+  reading, because the first and last 300 ms of the join lie in fewer
+  blocks than the rest: over 24 orders the ten level-matched lines spread
+  0.085 LU, and the same lines at their own levels, up to 7 dB apart,
+  0.42 LU (measured: `test_session_loud_reads_the_set`).
 
 ### `loud.true_peak_db`
 
@@ -663,8 +800,13 @@ is the tool for a clean fixed ratio.
   0.3 dB, `reduction_db` of 12.0 and a reported shortfall of 24 and 54 dB;
   giving the whole gain and limiting puts the floor 18 dB higher still
   (measured: `test_normalize_bounds_the_gain_it_gives`).
+- **Active mode**: a 100 ms burst inside silence, 280 ms in all, is
+  brought to -20.0 on `active_loud` within 1e-9 dB, where the default mode
+  raises for want of a reading; asked for the reading it has, it comes back
+  sample for sample (measured: `test_normalize_active_mode`).
 - **Register**: `"integrated"` for sounds over 3 s, `"short"` for effects,
-  `"speaker"` for a level on a small-speaker profile. With `limit=True`,
+  `"active"` for one short line levelled on its own (a set of them is
+  `session_gain`'s), `"speaker"` for a level on a small-speaker profile. With `limit=True`,
   targets a few decibels past the peak; further than that the report's
   `shortfall` is the answer.
 
@@ -995,6 +1137,20 @@ its 400 ms block in 10 ms steps because on a meter's 100 ms grid the reading
 of a 400 ms burst depends on its position by 0.574 dB, against 0.048 dB at
 10 ms (measured: `e100_loudness_oracle`).
 
+**Short lines.** A bark or a line of a second or two is longer than those
+two rulers are for and shorter than `integrated` is for: its integrated
+reading averages the line's own pauses and leading silence with the sound.
+`active_loud` removes the silence instead of gating blocks. It marks a
+sample as sound when the 10 ms of K-weighted power centred on it is within
+30 dB of the loudest such stretch, and averages the power of the marked
+samples. The threshold is relative to the clip, so the reading follows a
+gain exactly and has no absolute gate. Lines are still not levelled one by
+one, because any per-line reading follows what is loudest in that line and
+levelling by it removes the differences a performance put there.
+`session_loud` joins the marked samples of all the lines of a set and
+applies the block gating of BS.1770 to the join, and `session_gain` moves
+the whole set by one gain (measured: `test_session_gain_is_one_gain`).
+
 **True peak and inter-sample peaks.** Samples describe a band-limited
 waveform whose maximum can fall between two samples. A sine at a quarter of
 the rate sampled at 45°, 135°, ... has four equal samples per cycle at 0.707
@@ -1181,8 +1337,12 @@ Files
   span libvorbis accepts depends on rate and channel count and is not
   tabulated here, so an explicit `kbit` outside it raises after ffmpeg has
   been run.
-- `encode`'s `delay_s` describes ffmpeg's decoder. Encoded files name their
-  encoder (see Privacy).
+- `encode`'s `delay_s` and `peak_db` describe ffmpeg's decoder; another
+  decoder may return other peaks. `encode` reports `peak_db` and does not
+  act on it: a file that decodes over full scale is written all the same.
+  Encoded files name their encoder (see Privacy).
+- `phone_channel` models a phone as a recorder (its microphone band and its
+  codec). It says nothing about how a sound plays on a phone's speaker.
 - The ffmpeg read path returns float32 precision: exact for 16 and 24-bit
   sources, not for a 32-bit integer source in a non-WAV container. It names
   the source file on ffmpeg's command line, where other users of the same
@@ -1244,6 +1404,20 @@ Loudness
   says so. Its bounds (3 dB of make-up, 12 dB of limiting) are set on
   synthetic speech-like and pink signals.
 - More than two channels have no loudness reading.
+- `active_loud` depends on its threshold and its frame, most on decaying
+  sounds (about 2 dB between 30 and 50 dB), and reads a sound shorter than
+  about 50 ms low by 0.8 dB or more (see its register). Two readings are
+  comparable when both were taken at the same `rel_db` and `frame_s`.
+- `session_loud` depends on the order of the clips, by 0.42 LU for ten
+  lines up to 7 dB apart. `session_gain` does not correct its gain for
+  blocks that cross the -70 LUFS gate as `normalize` does; `achieved` and
+  `shortfall` state the miss. Both take one rate for the whole set and
+  cannot detect a clip passed at another.
+- The assignment of rulers to materials, its 50 ms boundary between
+  `event_energy` and `short_loud`, and the 30 dB threshold are conventions
+  set on synthetic signals; none has been checked by listening.
+- The profiles of `PROFILES` model playback through a small speaker and
+  `files.phone_channel` models capture by a phone.
 
 Rulers
 
@@ -1318,10 +1492,23 @@ values it reports, and ends with a count of tests passed, skipped and
 failed. `dev_smoke.py` must not be piped: its exit status is the result.
 `e100_loudness_oracle.py` compares `loam.mic.loud` with ffmpeg's `ebur128`
 over seven rates and seven synthetic materials, and with exact band-limited
-copies of white noise at 8, 11.025 and 16 kHz. It writes its readings to
-`render/e100/readings.json`, or to `<outdir>/e100/readings.json` when an
-output directory is given as its argument; that directory must pass the
-path guard.
+copies of white noise at 8, 11.025 and 16 kHz. When the `pyebur128` package
+can be imported it adds a third meter, libebur128 through its Python
+binding, and two checks; without the package it prints a note and leaves
+the column out. The package is not a dependency of loam and is supplied for
+the one run:
+
+    uv run --no-project --with numpy --with scipy --with pyebur128 \
+        python experiments/e100_loudness_oracle.py
+
+With pyebur128 0.1.1 (libebur128 1.2.6), `integrated` is within 0.004 LU of
+libebur128 at 44.1 and 48 kHz and within 0.051 LU from 22.05 kHz up, ffmpeg
+and libebur128 are within 0.007 LU of each other over the 49 clips, and the
+true-peak readings differ by up to 0.21 dB (pink noise at 16 kHz; libebur128
+oversamples four times under 96 kHz) (measured: `e100_loudness_oracle`).
+The experiment writes its readings to `render/e100/readings.json`, or to
+`<outdir>/e100/readings.json` when an output directory is given as its
+argument; that directory must pass the path guard.
 
 The figures on this page were measured on one build: Python 3.12.3, numpy
 2.4.6 and scipy 1.18.0 on x86-64 Linux, and ffmpeg 6.1.1 as packaged by
@@ -1329,10 +1516,13 @@ Ubuntu 24.04 (6.1.1-3ubuntu5), with libmp3lame, libvorbis and ffmpeg's
 native AAC encoder. The figures that depend on the ffmpeg build are the
 encoder strings under Privacy, the correlations 0.9941 and 0.9909 of the mp3
 and Vorbis round trips, the 1105 and 1818 samples of a piped mp3, the 1024
-and 1434 samples of a raw AAC decode, and the agreement with `ebur128`
+and 1434 samples of a raw AAC decode, the decoded peaks of `encode`
+(+0.12, +0.58 and +0.49 dBTP for the limited noise, -1.44 and -0.82 for the
+tone), and the agreement with `ebur128`
 (0.007 and 0.047 LU, 0.11 dB of true peak). Other builds may print other
 numbers while the tests' brackets (a correlation above 0.9, a decode more
-than 500 samples late, agreement within 0.1 LU) still hold.
+than 500 samples late, a limited master decoding more than 0.5 dB over its
+ceiling and a tone not, agreement within 0.1 LU) still hold.
 
 ## Acknowledgements
 
