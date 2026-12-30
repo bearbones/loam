@@ -98,6 +98,36 @@ track over the strings vibrating with their baked shapes
 (`godot --path harness`; `godot --headless --path harness -s
 dev/test_load.gd` prints `HARNESS: PASS`).
 
+## Recorded sound
+
+`loam.mic` is the wing for sound that already exists: a recorded voice, a
+foley take, a reference effect. It reads and writes files, changes the rate,
+measures loudness, true peak, noise floor, occupied band and clipping, and
+moves a take to a loudness target. The rate travels with the signal as
+`(x, sr)`, nothing is peak-normalised, its writers refuse any path inside the
+work tree except `render/`, so a recording cannot land where it could be
+committed, and what it prints names a take by a hash of its samples, not by
+its file name. [Reference: contract, API, rulers and their controls, theory and
+known limits](docs/recorded-audio.md). The examples assume a recording of
+your own at `render/take.wav` and are run from the repository root.
+
+```python
+from loam.mic import read, write, loud, rulers
+
+x, sr = read("render/take.wav")              # float64 at the file's own rate
+print(rulers.card(x, sr))                    # level, loudness, band, floor, flat tops
+y, report = loud.normalize(x, sr, -18.0)     # one gain; the report says what it held back
+write("render/take_level.wav", y, sr, bits=24)
+```
+
+The same from a shell, writing a second file because `level` replaces an
+existing one only with `--force`:
+
+```sh
+python3 -m loam.mic info render/take.wav
+python3 -m loam.mic level render/take.wav --to -18 --out render/take_shell.wav
+```
+
 ## The seam-craft rules
 
 1. Continuous oscillators quantize to whole cycles per loop.
