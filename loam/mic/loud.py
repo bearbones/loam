@@ -705,9 +705,11 @@ PROFILES = {
 # plus the slopes (dB per octave) at which the curve is continued
 # `below` its first band and `above` its last. The gains are
 # statistics, band by band, of published third-octave measurements of
-# phones playing pink noise through their loudspeakers (fifteen
-# phones, each at its highest volume setting, the microphone 15 cm
-# away): `typical` is the median, `thin` and `full` the quartiles,
+# phones playing pink noise through their loudspeakers (the spectra
+# Notebookcheck prints in its phone reviews: fifteen phones reviewed
+# 2021 to 2026, each at its highest volume setting, the microphone
+# 15 cm away; credited in docs/recorded-audio.md): `typical` is the
+# median, `thin` and `full` the quartiles,
 # and `moderate` the mean of the two phones that were measured about
 # 10 dB quieter than the rest. On five of the fifteen the bands from
 # 100 to 160 Hz were within 10 dB of the room, so those three columns
