@@ -34,13 +34,21 @@ rulers cover that ground:
   event_energy()   K-weighted energy referred to one second: equal
                    for equal-energy events however short, which is
                    how the ear ranks sounds under about 50 ms
+  active_loud()    K-weighted level over the part of a clip that is
+                   sound, whatever silence is round it: a bark, a
+                   syllable, a line under 3 s
+
+session_loud() reads a set of such clips as one programme, their
+silences taken out, and session_gain() gives the one gain that moves
+the set to a target, so the lines of one voice keep their levels
+against each other.
 
 true_peak_db() reads the peak of the waveform BETWEEN the samples,
 which is what a converter or a lossy codec will reproduce; it can sit
 3 dB above the largest sample. limit() holds a signal under a
 true-peak ceiling with a gain that only ever moves smoothly, and
-normalize() moves a sound to a loudness target and says in its report
-what it could not do.
+normalize() moves one sound to a loudness target and says in its
+report what it could not do.
 
 small_speaker_loud() answers a different question: how loud is this
 on a speaker with no bass? Two sounds equal in LUFS can sit 9 dB
@@ -106,6 +114,8 @@ REL_GATE = -10.0    # LU under the mean of the blocks past ABS_GATE
 OFFSET = -0.691     # makes a 997 Hz sine read its mean-square level
 SHORT_S = 3.0       # under this an integrated reading is flagged
 TAIL_S = 0.1        # silence appended so a filter's ring is counted
+ACTIVE_REL_DB = 30.0    # active_loud: how far under the loudest frame
+ACTIVE_FRAME_S = 0.010  # ... a sample's frame may sit, and that frame
 
 TP_RATE = 192000    # true peak: oversample to at least this
 TP_HALF = 64        # ... through a sinc this many input samples a side
@@ -296,7 +306,11 @@ def integrated_report(x, sr: int, mono_as: str = "dual") -> dict:
                new, and the relative gate is set by the very event
                it is gating: treat it as a rough figure and prefer
                short_loud() or event_energy()."""
-    p, rate = _k_power(x, sr, mono_as)
+    return _gate(*_k_power(x, sr, mono_as))
+
+
+def _gate(p: np.ndarray, rate: int) -> dict:
+    """integrated_report() of a K-weighted power track at `rate`."""
     secs = len(p) / rate
     z = _block_means(p, int(round(HOP_S * rate)), int(round(BLOCK_S / HOP_S)))
     out = dict(lufs=float("nan"), secs=secs, blocks=len(z), kept=0,
@@ -372,9 +386,11 @@ def short_loud(x, sr: int, window_s: float = 0.125,
     reads event_energy() + 9.03 dB, drifting 0.5 dB under that at
     30 ms and 1.6 dB at 100 ms: 10 log10((1 - exp(-T / 0.125)) / T)
     less 9.03), but event_energy() says it without a window in the
-    way. Defined for any length; nothing depends on
-    where the sound sits in the file. A steady signal reads its
-    integrated loudness."""
+    way. Over clicks of 1 to 50 ms the two stand 8.0 to 9.0 dB
+    apart, so they put clicks in one order (tools/test_mic_loud.py:
+    test_short_loud_and_event_energy_rank_clicks_alike). Defined
+    for any length; nothing depends on where the sound sits in the
+    file. A steady signal reads its integrated loudness."""
     if window_s <= 0.0:
         raise ValueError(f"window_s must be positive: {window_s}")
     p, rate = _k_power(x, sr, mono_as)
@@ -400,6 +416,141 @@ def event_energy(x, sr: int, mono_as: str = "dual") -> float:
     ring of a low thump is counted."""
     p, rate = _k_power(x, sr, mono_as, tail_s=TAIL_S)
     return OFFSET + _db(p.sum() / rate)
+
+
+def _active(p: np.ndarray, rate: int, rel_db: float,
+        frame_s: float) -> np.ndarray:
+    """The part of a power track that is the sound: the samples whose
+    own frame, the frame_s of power centred on the sample, is within
+    rel_db of the loudest such frame. One frame per sample, so
+    nothing depends on where a frame grid would fall. Half a frame
+    of silence is put before the track, the half frame a clip inside
+    silence has before its first sample. Empty for silence."""
+    if not rel_db > 0.0:
+        raise ValueError(f"rel_db must be positive: {rel_db}")
+    if not frame_s > 0.0:
+        raise ValueError(f"frame_s must be positive: {frame_s}")
+    f = max(1, int(round(frame_s * rate)))
+    p = np.concatenate([np.zeros(f // 2), p])
+    c = np.concatenate([np.zeros(f // 2 + 1), np.cumsum(p)])
+    c = np.concatenate([c, np.full(f - 1 - f // 2, c[-1])])
+    z = c[f:] - c[:-f]          # the frame around each sample of p
+    top = z.max(initial=0.0)
+    return p[(z >= top * 10.0 ** (-rel_db / 10.0)) & (top > 0.0)]
+
+
+def _active_power(x, sr: int, rel_db: float, frame_s: float,
+        mono_as: str) -> tuple:
+    """(K-weighted power of the active samples of one clip, rate).
+    TAIL_S and a frame of silence are appended first, so that a clip
+    cut tight has the ring and the half frame past its last sample
+    that the same clip has inside silence."""
+    p, rate = _k_power(x, sr, mono_as, tail_s=TAIL_S + frame_s)
+    return _active(p, rate, rel_db, frame_s), rate
+
+
+def active_loud(x, sr: int, rel_db: float = ACTIVE_REL_DB,
+        frame_s: float = ACTIVE_FRAME_S, mono_as: str = "dual") -> float:
+    """Level of the sound in a clip in LUFS, whatever silence the
+    clip carries: the K-weighted mean square over the samples that
+    are sound. A sample is sound when the frame_s of power centred
+    on it is within rel_db of the loudest such frame.
+
+    For a bark, a syllable, a line under 3 s: where integrated() has
+    no reading (under 400 ms) or one that moves with the padding. A
+    100 ms burst under four paddings reads the same here to 1e-9 dB,
+    where integrated() moves 1.06 LU and a plain K-weighted mean
+    5.6 dB. There is a frame for every sample, not a grid of them:
+    on a grid of whole 10 ms frames a 20 ms burst reads 1.76 dB
+    apart with where it starts. Steady noise reads its ungated
+    K-weighted level (6 s of pink noise 0.016 dB under it: the half
+    frame at each end is counted). A gain of g dB moves the reading
+    by g, because the threshold hangs from the clip's own loudest
+    frame (tools/test_mic_loud.py:
+    test_active_loud_reads_the_sound_not_the_padding).
+
+    Register (test_active_loud_register). The reading belongs to
+    its threshold: say rel_db beside it.
+    - A decaying sound has no edge, so the threshold decides how
+      much of the tail is averaged in. An exponential decay reads
+      10 log10((1 - 10 ** (-rel_db / 10)) / rel_db) plus a constant:
+      2.21 dB lower at 50 than at 30. Measured on tones and noise
+      decaying 60 dB in 0.1 to 2 s: 1.93 to 2.20 dB lower at 50,
+      1.33 to 1.80 dB higher at 20. A speech-like line, which has
+      edges, reads 0.19 dB lower at 50 and 0.50 higher at 20.
+    - The part-filled frames at the two edges of a sound count as
+      sound, so a burst of T seconds reads about
+      10 log10(T / (T + frame_s)) under its level: 0.05 dB at
+      800 ms, 0.21 at 200, 0.43 at 100, 0.84 at 50, 1.93 at 20 and
+      3.42 at 10 ms, where short_loud() reads the 100 ms burst 2.63
+      and the 20 ms one 8.57 low. From 100 ms up the reading is the
+      level within half a decibel; under about 50 ms use
+      event_energy().
+    - frame_s moves it the same way: a speech-like line reads
+      0.15 dB higher with 5 ms frames and 0.17 lower with 20 ms.
+
+    TAIL_S and a frame of silence are appended before filtering, as
+    event_energy() appends one, so a clip cut tight reads as it does
+    inside silence. -inf for silence and for no samples."""
+    p, _ = _active_power(x, sr, rel_db, frame_s, mono_as)
+    return OFFSET + _db(p.mean()) if len(p) else float("-inf")
+
+
+def _clips(clips) -> list:
+    """A set of clips as a list. An array is refused: it is one
+    signal, and read as a set it would be one clip per sample."""
+    if isinstance(clips, np.ndarray):
+        raise ValueError("clips is a list of signals at one rate; pass "
+                "one signal as [x]")
+    clips = list(clips)
+    if not clips:
+        raise ValueError("no clips")
+    return clips
+
+
+def session_loud(clips, sr: int, rel_db: float = ACTIVE_REL_DB,
+        mono_as: str = "dual") -> float:
+    """Loudness of a set of clips read as one programme, in LUFS:
+    the sound of each clip as active_loud() finds it (the samples
+    within rel_db of that clip's own loudest 10 ms frame), joined
+    end to end with the silence left out, and read as integrated()
+    reads: 400 ms blocks, both gates.
+
+    For the lines of one voice from one session. Read one at a time,
+    short lines have no steady integrated reading: ten speech-like
+    lines of 0.9 to 2.4 s levelled alike by active_loud() read
+    3.8 LU apart on integrated(), which counts each line's pauses
+    with it. Read as a set, those ten lines at -30.0 read -29.99
+    (tools/test_mic_loud.py: test_session_loud_reads_the_set).
+
+    One rate for the set. `sr` is the rate of every clip, as a
+    signal's rate always travels beside it: a clip recorded at
+    another rate is brought to it by the caller with
+    files.resample(). Nothing here can tell a clip at the wrong
+    rate from a lower voice, and a list of rates raises. Brought
+    to 24 and 44.1 kHz the ten lines above read within 0.003 LU of
+    their 48 kHz reading, and at 16 kHz 0.017 LU under it, the
+    resampler having taken their top 800 Hz. Mono and stereo clips
+    may share a set; an array in place of the list raises, since it
+    is one signal.
+
+    Silence round any clip changes nothing, and a gain of g dB on
+    every clip moves the reading by g. The order of the clips does
+    matter, a little: the first and last 300 ms of the join lie in
+    fewer blocks than the rest. Over 24 orders the ten level-matched
+    lines spread 0.08 LU, and the same lines at levels up to 7 dB
+    apart 0.42 LU. NaN when the set holds under 400 ms of sound in
+    all."""
+    parts, rate = _session(_clips(clips), sr, rel_db, mono_as)
+    return _gate(np.concatenate(parts), rate)["lufs"]
+
+
+def _session(clips: list, sr: int, rel_db: float, mono_as: str) -> tuple:
+    """(the active K-weighted power of each clip, the rate it is
+    at)."""
+    parts = [_active_power(x, sr, rel_db, ACTIVE_FRAME_S, mono_as)
+            for x in clips]
+    return [p for p, _ in parts], parts[0][1]
 
 
 # ------------------------------------------------------------- true peak
@@ -766,10 +917,12 @@ def _measure(x, sr: int, mode: str, mono_as: str, profile) -> float:
         return integrated(x, sr, mono_as)
     if mode == "short":
         return short_loud(x, sr, mono_as=mono_as)
+    if mode == "active":
+        return active_loud(x, sr, mono_as=mono_as)
     if mode == "speaker":
         return small_speaker_loud(x, sr, profile, mono_as)
-    raise ValueError('mode must be "integrated", "short" or "speaker": '
-            f"{mode!r}")
+    raise ValueError('mode must be "integrated", "short", "active" or '
+            f'"speaker": {mode!r}')
 
 
 def _reach(x, sr: int, target: float, measured: float, mode: str,
@@ -820,6 +973,8 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
     target   the reading wanted, in the units of the mode.
     mode     which ruler: "integrated" (LUFS; lines, beds, anything
              over about 3 s), "short" (short_loud, LUFS; effects),
+             "active" (active_loud at its default threshold of
+             30 dB, LUFS; one bark or short line on its own),
              "speaker" (small_speaker_loud with `profile`). The
              default is the standard measure; for a clip under 3 s
              the report says `short=True` and "short" is the better
@@ -930,3 +1085,91 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
             achieved=achieved, peak_db=true_peak_db(y, sr),
             limited_by_peak=bool(held), reduction_db=max(cut, 0.0),
             shortfall=target - achieved, short=len(y) / _rate(sr) < SHORT_S)
+
+
+# --------------------------------------------------------------- session
+
+def session_gain(clips, sr: int, target: float = -20.0,
+        peak_db: float = -1.0, rel_db: float = ACTIVE_REL_DB,
+        mono_as: str = "dual"):
+    """The one gain that brings a set of clips to a loudness target
+    -> (gain_db, report). Nothing is applied and no clip is
+    returned: pass the gain to files.gain_db() for every clip of
+    the set, and the lines keep their levels against each other.
+
+    target   the session_loud() reading wanted. The default,
+             -20 LUFS, is a level for one voice's lines to sit at
+             before a mix is made of them. It is not a loudness
+             target for a mix, which is a statement about minutes of
+             everything playing together and applies to no single
+             clip.
+    peak_db  ceiling in dBTP for the highest true peak in the set.
+             A gain that would pass it stops 1e-8 dB under it, as
+             in normalize(), and the report states the shortfall.
+    rel_db, mono_as  as session_loud().
+
+    Why one gain. A ruler read per line follows what is loudest in
+    that line: with the loudest syllable of a 2.4 s line raised by
+    6 dB, short_loud() reads 5.51 dB more and active_loud() 2.05,
+    and levelling by either takes that much of the performance
+    back. The set's reading moves 0.42 dB, and the line's `offset`
+    below rises 1.63 dB
+    (tools/test_mic_loud.py: test_session_gain_is_one_gain).
+
+    report: dict(target, measured, gain_db, achieved, peak_db,
+    limited_by_peak, shortfall, rel_db, secs, short, clips).
+      measured         session_loud() of the set as given
+      achieved         the same read again under gain_db. Where it
+                       misses the target with limited_by_peak False,
+                       blocks crossed the -70 LUFS gate; the gain is
+                       not corrected for that as normalize() corrects
+                       its own
+      peak_db          the highest true peak of the set under the
+                       gain, dBTP
+      shortfall        target - achieved, dB
+      rel_db           the threshold the readings were taken at
+      secs             seconds of sound in the set, silence left out;
+                       short is True under 3 s
+      clips            one dict per clip, in the order given:
+                       sha12, secs (the whole clip), active (its
+                       active_loud()), offset (active - measured) and
+                       peak_db (under the gain). offset is how far a
+                       line stands from the set: copies of one line
+                       read within 0.03 dB of 0, and a line turned up
+                       8 dB reads 6.36 dB higher against the others,
+                       the set itself having moved 1.64.
+
+    A set with no reading (silent, or under 400 ms of sound in all)
+    raises ValueError, and so does a target that is not finite."""
+    target = float(target)
+    if not np.isfinite(target):
+        raise ValueError(f"target must be a finite number: {target}")
+    clips = _clips(clips)
+    sr = _rate(sr)
+    parts, rate = _session(clips, sr, rel_db, mono_as)
+    joined = np.concatenate(parts)
+    measured = _gate(joined, rate)["lufs"]
+    if not np.isfinite(measured):
+        raise ValueError(
+                f"no reading for this set ({measured}): its clips are "
+                "silent, or hold under 400 ms of sound between them")
+    peaks = [true_peak_db(x, sr) for x in clips]
+    gain = target - measured
+    # aimed just under the ceiling, as normalize() aims
+    room = peak_db - NORM_UNDER_DB - max(peaks)
+    held = gain > room
+    if held:
+        gain = room
+    achieved = _gate(joined * 10.0 ** (gain / 10.0), rate)["lufs"]
+    rows = []
+    for x, p, peak in zip(clips, parts, peaks, strict=True):
+        own = OFFSET + _db(p.mean()) if len(p) else float("-inf")
+        rows.append(dict(sha12=files.sha12(x), secs=len(x) / sr,
+                active=own, offset=own - measured, peak_db=peak + gain))
+    secs = len(joined) / rate
+    return gain, dict(
+            target=target, measured=measured, gain_db=gain,
+            achieved=achieved, peak_db=max(peaks) + gain,
+            limited_by_peak=bool(held), shortfall=target - achieved,
+            rel_db=float(rel_db), secs=secs, short=secs < SHORT_S,
+            clips=rows)
