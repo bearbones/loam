@@ -243,11 +243,20 @@ def k_weight(x, sr: int):
 def _k_power(x, sr: int, mono_as: str, tail_s: float = 0.0):
     """(K-weighted power per sample summed over the channels with
     their weights, rate it is at). tail_s of silence is appended
-    first when the filters' ring must be counted."""
+    first when the clip is to be read as it sits inside silence,
+    with the filters' ring past its last sample. Below K_MIN_SR
+    such a clip also gets TP_HALF samples of silence in front: there
+    it is oversampled, and the interpolator rings that far ahead of
+    a clip that starts mid-sound (0.0003 dB of a 100 ms burst cut
+    square at 8 kHz, which the burst has inside silence and would
+    lose at the head of the array)."""
     planes, w = _planes(x, mono_as)
     if tail_s > 0.0 and len(planes):
-        pad = np.zeros((int(round(tail_s * _rate(sr))), planes.shape[1]))
-        planes = np.concatenate([planes, pad])
+        lead = TP_HALF if _rate(sr) < K_MIN_SR else 0
+        tail = int(round(tail_s * _rate(sr)))
+        ch = planes.shape[1]
+        planes = np.concatenate([np.zeros((lead, ch)), planes,
+                np.zeros((tail, ch))])
     y, rate = k_weight(planes, sr)
     # channel by channel: a matrix product would hand a trivial sum
     # to the BLAS thread pool
@@ -386,14 +395,23 @@ def short_loud(x, sr: int, window_s: float = 0.125,
     reads event_energy() + 9.03 dB, drifting 0.5 dB under that at
     30 ms and 1.6 dB at 100 ms: 10 log10((1 - exp(-T / 0.125)) / T)
     less 9.03), but event_energy() says it without a window in the
-    way. Over clicks of 1 to 50 ms the two stand 8.0 to 9.0 dB
-    apart, so they put clicks in one order (tools/test_mic_loud.py:
-    test_short_loud_and_event_energy_rank_clicks_alike). Defined
-    for any length; nothing depends on where the sound sits in the
-    file. A steady signal reads its integrated loudness."""
+    way. Over clicks of 1 to 50 ms the two stand 8.19 to 9.02 dB
+    apart, where that form gives 8.19 at 50 ms and 9.01 at 1 ms.
+    Clicks more than that 0.82 dB apart in energy therefore come out
+    in one order on both; closer ones of different length may not: a
+    50 ms click holding 0.5 dB more energy than a 1 ms one reads
+    0.30 dB lower here (tools/test_mic_loud.py:
+    test_short_loud_and_event_energy_rank_clicks_alike).
+
+    Defined for any length. 0.1 s of silence is appended before
+    filtering, as event_energy() appends it, so the high-pass ring
+    of a low click is counted and nothing depends on where the sound
+    sits in the file: read only as far as its last sample, 10 ms of
+    40 Hz cut tight is 2.35 dB under the same click inside silence
+    (same test). A steady signal reads its integrated loudness."""
     if window_s <= 0.0:
         raise ValueError(f"window_s must be positive: {window_s}")
-    p, rate = _k_power(x, sr, mono_as)
+    p, rate = _k_power(x, sr, mono_as, tail_s=TAIL_S)
     if len(p) == 0:
         return float("-inf")
     a = 1.0 - np.exp(-1.0 / (window_s * rate))
@@ -444,7 +462,8 @@ def _active_power(x, sr: int, rel_db: float, frame_s: float,
     """(K-weighted power of the active samples of one clip, rate).
     TAIL_S and a frame of silence are appended first, so that a clip
     cut tight has the ring and the half frame past its last sample
-    that the same clip has inside silence."""
+    that the same clip has inside silence (and, at a rate that is
+    oversampled, the ring before its first: see _k_power)."""
     p, rate = _k_power(x, sr, mono_as, tail_s=TAIL_S + frame_s)
     return _active(p, rate, rel_db, frame_s), rate
 
@@ -491,7 +510,8 @@ def active_loud(x, sr: int, rel_db: float = ACTIVE_REL_DB,
 
     TAIL_S and a frame of silence are appended before filtering, as
     event_energy() appends one, so a clip cut tight reads as it does
-    inside silence. -inf for silence and for no samples."""
+    inside silence, at 8 kHz as at 48 (_k_power). -inf for silence
+    and for no samples."""
     p, _ = _active_power(x, sr, rel_db, frame_s, mono_as)
     return OFFSET + _db(p.mean()) if len(p) else float("-inf")
 
@@ -539,8 +559,13 @@ def session_loud(clips, sr: int, rel_db: float = ACTIVE_REL_DB,
     matter, a little: the first and last 300 ms of the join lie in
     fewer blocks than the rest. Over 24 orders the ten level-matched
     lines spread 0.08 LU, and the same lines at levels up to 7 dB
-    apart 0.42 LU. NaN when the set holds under 400 ms of sound in
-    all."""
+    apart 0.42 LU.
+
+    NaN when the set holds under 400 ms of sound in all. -inf when
+    it holds more and no 400 ms block of it passes the -70 LUFS
+    gate, which active_loud() does not have and this reading, being
+    integrated()'s, does: ten lines at -75.0 on active_loud() read
+    -inf as a set, and at -65.0 they read -64.99."""
     parts, rate = _session(_clips(clips), sr, rel_db, mono_as)
     return _gate(np.concatenate(parts), rate)["lufs"]
 
@@ -1113,12 +1138,15 @@ def session_gain(clips, sr: int, target: float = -20.0,
     6 dB, short_loud() reads 5.51 dB more and active_loud() 2.05,
     and levelling by either takes that much of the performance
     back. The set's reading moves 0.42 dB, and the line's `offset`
-    below rises 1.63 dB
+    below rises 1.68 dB
     (tools/test_mic_loud.py: test_session_gain_is_one_gain).
 
-    report: dict(target, measured, gain_db, achieved, peak_db,
-    limited_by_peak, shortfall, rel_db, secs, short, clips).
+    report: dict(target, measured, active, gain_db, achieved,
+    peak_db, limited_by_peak, shortfall, rel_db, secs, short, clips).
       measured         session_loud() of the set as given
+      active           the set on the ruler its clips are read on:
+                       the mean square of all its active samples,
+                       with no blocks and no gates (LUFS, as given)
       achieved         the same read again under gain_db. Where it
                        misses the target with limited_by_peak False,
                        blocks crossed the -70 LUFS gate; the gain is
@@ -1132,15 +1160,23 @@ def session_gain(clips, sr: int, target: float = -20.0,
                        short is True under 3 s
       clips            one dict per clip, in the order given:
                        sha12, secs (the whole clip), active (its
-                       active_loud()), offset (active - measured) and
-                       peak_db (under the gain). offset is how far a
-                       line stands from the set: copies of one line
-                       read within 0.03 dB of 0, and a line turned up
-                       8 dB reads 6.36 dB higher against the others,
-                       the set itself having moved 1.64.
+                       active_loud()), offset (its active less the
+                       set's) and peak_db (under the gain). offset
+                       is how far a line stands from the set, one
+                       ruler read twice: copies of one clip read 0
+                       whatever the clip, and a line turned up 8 dB
+                       reads 6.44 dB higher, 8.00 against the others,
+                       the set's active level having moved 1.56.
+                       Taken against `measured`, which has gates the
+                       clip's reading has not, six copies of a line
+                       whose last 60 % is 15 dB down would read
+                       -1.84.
 
-    A set with no reading (silent, or under 400 ms of sound in all)
-    raises ValueError, and so does a target that is not finite."""
+    A set with no reading raises ValueError, and the message says
+    which of two things it is: the clips are silent or hold under
+    400 ms of sound in all, or no 400 ms of that sound passes the
+    -70 LUFS gate (see session_loud()). So does a target that is not
+    finite."""
     target = float(target)
     if not np.isfinite(target):
         raise ValueError(f"target must be a finite number: {target}")
@@ -1149,10 +1185,16 @@ def session_gain(clips, sr: int, target: float = -20.0,
     parts, rate = _session(clips, sr, rel_db, mono_as)
     joined = np.concatenate(parts)
     measured = _gate(joined, rate)["lufs"]
+    if np.isnan(measured):
+        raise ValueError(
+                "no reading for this set: its clips are silent, or hold "
+                "under 400 ms of sound between them")
+    level = OFFSET + _db(joined.mean())
     if not np.isfinite(measured):
         raise ValueError(
-                f"no reading for this set ({measured}): its clips are "
-                "silent, or hold under 400 ms of sound between them")
+                f"no reading for this set: its sound stands at {level:.1f} "
+                f"LUFS and no 400 ms of it passes the {ABS_GATE:.0f} LUFS "
+                "gate the set is read through")
     peaks = [true_peak_db(x, sr) for x in clips]
     gain = target - measured
     # aimed just under the ceiling, as normalize() aims
@@ -1165,10 +1207,10 @@ def session_gain(clips, sr: int, target: float = -20.0,
     for x, p, peak in zip(clips, parts, peaks, strict=True):
         own = OFFSET + _db(p.mean()) if len(p) else float("-inf")
         rows.append(dict(sha12=files.sha12(x), secs=len(x) / sr,
-                active=own, offset=own - measured, peak_db=peak + gain))
+                active=own, offset=own - level, peak_db=peak + gain))
     secs = len(joined) / rate
     return gain, dict(
-            target=target, measured=measured, gain_db=gain,
+            target=target, measured=measured, active=level, gain_db=gain,
             achieved=achieved, peak_db=max(peaks) + gain,
             limited_by_peak=bool(held), shortfall=target - achieved,
             rel_db=float(rel_db), secs=secs, short=secs < SHORT_S,

@@ -695,6 +695,25 @@ def _grid_active(x: np.ndarray, rel_db: float = 30.0) -> float:
             z[z >= z.max() * 10 ** (-rel_db / 10)].mean())
 
 
+def _active_bare(x, sr: int, tail_s: float, lead: int = 0) -> float:
+    """active_loud() of a mono clip with the silence that is put
+    round it chosen by the caller: the negative controls leave some
+    of it out."""
+    y, rate = loud.k_weight(np.concatenate([np.zeros(lead), x,
+            np.zeros(int(round(tail_s * sr)))]), sr)
+    return -0.691 + 10 * np.log10(
+            loud._active(2.0 * y * y, rate, 30.0, 0.010).mean())
+
+
+def _quiet_tail(x: np.ndarray, sr: int = 48000) -> np.ndarray:
+    """x with its last 60 % turned down 15 dB through a 20 ms ramp."""
+    k, r = int(0.4 * len(x)), int(0.02 * sr)
+    g = np.ones(len(x))
+    g[k:] = 10.0 ** (-15.0 / 20.0)
+    g[k - r:k] = np.linspace(1.0, g[-1], r)
+    return x * g
+
+
 def _decay(t60: float, noise: bool, sr: int = 48000) -> np.ndarray:
     """3 s of a 440 Hz tone or of noise falling 60 dB every t60."""
     t = np.arange(3 * sr) / sr
@@ -721,10 +740,13 @@ def _raise_a_syllable(x: np.ndarray, sr: int = 48000) -> np.ndarray:
 def test_active_loud_reads_the_sound_not_the_padding():
     """Known answer: steady noise and a steady tone read their plain
     K-weighted level. Identity: silence round a 100 ms burst, where
-    the burst starts, and a gain change nothing but the gain.
-    Negative controls: integrated() and a plain mean move with the
-    padding, and a grid of whole frames with where the burst
-    starts."""
+    the burst starts, and a gain change nothing but the gain, and a
+    clip cut tight at either end reads as it does in silence, at the
+    rates that are oversampled too. Negative controls: integrated()
+    and a plain mean move with the padding, a grid of whole frames
+    with where the burst starts, and a reading that leaves out the
+    silence after a low tone, or before a clip at 8 to 16 kHz, with
+    the cut."""
     sr = 48000
     low = [loud.active_loud(x, sr) - _k_mean(x)
             for x in (_pink(), _tone(997.0))]
@@ -754,6 +776,35 @@ def test_active_loud_reads_the_sound_not_the_padding():
             f"{np.ptp(grid):.3f}, {np.ptp(act):.1e}",
             "> 1.5 dB (fail), < 1e-9")
     assert np.ptp(grid) > 1.5 and np.ptp(act) < 1e-9, f"{grid} {act}"
+    # the ring past the last sample: 200 ms of 40 Hz cut square reads
+    # the same cut tight; with one frame of silence after it, not
+    hum = 0.25 * np.cos(2 * np.pi * 40.0 * np.arange(9600) / sr)
+    held = loud.active_loud(_in_silence(hum, 0.2, 0.4), sr)
+    short = _active_bare(hum, sr, 0.010) - held
+    _note("40 Hz cut square, tight against in silence: here, and with "
+            "a frame of tail only", f"{loud.active_loud(hum, sr) - held:.1e}"
+            f", {short:.3f}", "< 1e-9, 0.157 dB (fail)")
+    assert abs(loud.active_loud(hum, sr) - held) < 1e-9
+    assert abs(_active_bare(hum, sr, 0.110) - held) < 1e-9
+    assert abs(short - 0.157) < 0.02, f"{short}"
+    # ... and the ring before the first: under 22.05 kHz the clip is
+    # oversampled, and a clip that starts mid-sound keeps what the
+    # interpolator rings ahead of it
+    here, bare = [], []
+    for r in (8000, 11025, 16000):
+        b = 0.25 * np.sin(2 * np.pi * 1000.0 * np.arange(r // 10) / r)
+        pads = [b] + [_in_silence(b, *pad, sr=r) for pad in PADS]
+        here.append(max(np.ptp([ruler(x, r) for x in pads]) for ruler in (
+                loud.active_loud, loud.short_loud, loud.event_energy)))
+        bare.append(np.ptp([_active_bare(x, r, 0.110) for x in pads]))
+        assert abs(_active_bare(b, r, 0.110, 64) - loud.active_loud(b, r)
+                ) < 1e-9
+    _note("100 ms cut square at 8, 11.025, 16 kHz, tight and four "
+            "paddings: spread here, and with no silence in front",
+            f"{max(here):.1e}, {[f'{v:.1e}' for v in bare]}",
+            "< 1e-9, 2e-5 to 1e-3 dB (fail)")
+    assert max(here) < 1e-9, f"{here}"
+    assert all(2e-5 < v < 1e-3 for v in bare), f"{bare}"
     # identity: a gain moves the reading by the gain; channels
     line = _lines()[5]
     a0 = loud.active_loud(line, sr)
@@ -826,9 +877,11 @@ def test_active_loud_register():
 
 def test_session_loud_reads_the_set():
     """Known answer: ten lines at one active level read that level
-    as a set. Negative: read one at a time on integrated() they are
-    decibels apart. Identity: silence round the clips, a gain, the
-    rate and the channel layout."""
+    as a set; at their own levels they read 0.198 LU lower at 50 dB
+    than at 30. Negative: read one at a time on integrated() they
+    are decibels apart. Identity: silence round the clips, a gain,
+    the rate and the channel layout. The -70 LUFS gate is the
+    set's: lines at -75.0 each read -inf together."""
     sr = 48000
     lines = list(_lines_alike())
     got = loud.session_loud(lines, sr)
@@ -851,13 +904,33 @@ def test_session_loud_reads_the_set():
             for k, x in enumerate(lines)]
     assert abs(loud.session_loud(mixed, sr) - got) < 1e-9
     assert abs(loud.session_loud(tuple(lines), sr, rel_db=30.0) - got) == 0.0
+    # the threshold is the clips': at 50 dB more of each line counts
+    own = list(_lines())
+    d50 = loud.session_loud(own, sr, rel_db=50.0) - loud.session_loud(own, sr)
+    _note("ten lines read at 50 dB against 30 dB", f"{d50:.3f}",
+            "-0.198 +/- 0.03 LU")
+    assert abs(d50 + 0.198) < 0.03, f"{d50}"
     # one rate for the set: the caller resamples
-    off = [loud.session_loud([files.resample(x, sr, r) for x in lines], r)
-            - got for r in (16000, 24000, 44100)]
+    at = {r: [files.resample(x, sr, r) for x in lines]
+            for r in (16000, 24000, 44100)}
+    off = [loud.session_loud(at[r], r) - got for r in at]
     _note("the set at 16, 24 and 44.1 kHz against 48 kHz",
             [round(v, 4) for v in off], "within 0.03, 0.005, 0.005 LU")
     assert abs(off[0]) < 0.03 and max(abs(v) for v in off[1:]) < 0.005, (
             f"{off}")
+    # silence round clips that start mid-sound, at a rate that is
+    # oversampled
+    cut = [x[4000:] for x in at[16000]]
+    wide = [_in_silence(x, 0.5, 0.5, sr=16000) for x in cut]
+    assert abs(loud.session_loud(wide, 16000)
+            - loud.session_loud(cut, 16000)) < 1e-9
+    # the -70 LUFS gate is the set's, not the clips': lines that each
+    # have a reading can have none together
+    quiet = {lv: [files.gain_db(x, lv + 30.0) for x in lines]
+            for lv in (-65.0, -75.0)}
+    assert abs(loud.active_loud(quiet[-75.0][3], sr) + 75.0) < 1e-9
+    assert abs(loud.session_loud(quiet[-65.0], sr) - got + 35.0) < 1e-9
+    assert loud.session_loud(quiet[-75.0], sr) == float("-inf")
     # negative: a clip at another rate passed as it is reads as a
     # different sound, and nothing can tell
     wrong = list(lines)
@@ -885,15 +958,18 @@ def test_session_loud_reads_the_set():
 def test_session_gain_is_one_gain():
     """Known answer: the gain given, applied to every clip, brings
     the set to the target. Identity: a set at its target gets 0.0,
-    and nothing is applied. Negative: a ruler read per line follows
-    one raised syllable, which the set's reading hardly sees."""
+    nothing is applied, and copies of one clip stand 0.0 from their
+    set. Negative: a ruler read per line follows one raised
+    syllable, which the set's reading hardly sees, and an offset
+    taken against the gated reading puts a clip with a quiet tail
+    1.8 dB from its own copies."""
     sr = 48000
     lines = list(_lines())
     before = [files.sha12(x) for x in lines]
     gain, rep = loud.session_gain(lines, sr)
-    assert set(rep) == {"target", "measured", "gain_db", "achieved",
-            "peak_db", "limited_by_peak", "shortfall", "rel_db", "secs",
-            "short", "clips"}, f"{sorted(rep)}"
+    assert set(rep) == {"target", "measured", "active", "gain_db",
+            "achieved", "peak_db", "limited_by_peak", "shortfall", "rel_db",
+            "secs", "short", "clips"}, f"{sorted(rep)}"
     assert [files.sha12(x) for x in lines] == before, "a clip was changed"
     base = loud.session_loud(lines, sr)
     assert rep["measured"] == base and rep["gain_db"] == gain
@@ -909,26 +985,53 @@ def test_session_gain_is_one_gain():
         assert set(row) == {"sha12", "secs", "active", "offset", "peak_db"}
         assert row["sha12"] == files.sha12(x) and row["secs"] == len(x) / sr
         assert abs(row["active"] - loud.active_loud(x, sr)) < 1e-9
-        assert row["offset"] == row["active"] - base
+        assert row["offset"] == row["active"] - rep["active"]
         assert abs(row["peak_db"] - loud.true_peak_db(x, sr) - gain) < 1e-9
     assert abs(rep["peak_db"] - max(r["peak_db"] for r in rep["clips"])) == 0
     # identity: a set already at its target
     g0, r0 = loud.session_gain(lines, sr, target=base)
     assert g0 == 0.0 and r0["shortfall"] == 0.0, f"{g0} {r0}"
-    # offset: copies of one line stand at the set's level
-    same = [abs(loud.session_gain([lines[k]] * 6, sr)[1]["clips"][0][
-            "offset"]) for k in (0, 4, 9)]
-    assert max(same) < 0.03, f"{same}"
+    # the set's active level: lines at -30.0 each stand at -30.0, and
+    # 0.5 s of tone beside 1 s of it 6 dB down at their mean by length
+    # (each burst counts the half frame beyond its two ends)
+    ra = loud.session_gain(list(_lines_alike()), sr)[1]
+    assert abs(ra["active"] + 30.0) < 1e-9, f"{ra['active']}"
+    assert max(abs(r["offset"]) for r in ra["clips"]) < 1e-9
+    two = loud.session_gain([_burst(0.5, amp=0.2), _burst(1.0, amp=0.1)],
+            sr)[1]
+    a, b = (10 ** (r["active"] / 10) for r in two["clips"])
+    want = 10 * np.log10((0.51 * a + 1.01 * b) / 1.52)
+    assert abs(two["active"] - want) < 0.01, f"{two['active']} {want}"
+    # offset: copies of one clip stand at their set's level, whatever
+    # the clip. Against the gated reading (negative) they do not
+    same = {"a line": lines[9], "a line with a quiet tail":
+            _quiet_tail(lines[9]), "a noise decay": _decay(2.0, True),
+            "a tone decay": _decay(2.0, False)}
+    own, gated = [], []
+    for x in same.values():
+        r = loud.session_gain([x] * 6, sr)[1]
+        own.append(r["clips"][0]["offset"])
+        gated.append(r["clips"][0]["active"] - r["measured"])
+    _note("six copies of one clip: its offset, and the same against the "
+            "gated reading", f"{max(abs(v) for v in own):.1e}, "
+            f"{[round(v, 3) for v in gated]}",
+            "< 1e-9; -0.03, -1.84, -0.73, -0.73 (fail)")
+    assert max(abs(v) for v in own) < 1e-9, f"{own}"
+    assert abs(gated[0]) < 0.05 and abs(gated[1] + 1.84) < 0.1, f"{gated}"
+    assert all(abs(v + 0.73) < 0.1 for v in gated[2:]), f"{gated}"
     # ... and a line 8 dB hot stands out by 8 dB against the others
     offs = np.array([r["offset"] for r in rep["clips"]])
     hot = list(lines)
     hot[3] = files.gain_db(lines[3], 8.0)
     _, rh = loud.session_gain(hot, sr)
     moved = np.array([r["offset"] for r in rh["clips"]]) - offs
-    _note("one line of ten up 8 dB: the set moves, its offset moves",
-            f"{rh['measured'] - base:.3f}, {moved[3]:.3f}", "1.64, 6.36")
+    _note("one line of ten up 8 dB: the set's reading, its active level "
+            "and the line's offset move", f"{rh['measured'] - base:.3f}, "
+            f"{rh['active'] - rep['active']:.3f}, {moved[3]:.3f}",
+            "1.64, 1.56, 6.44")
     assert abs(rh["measured"] - base - 1.64) < 0.05, f"{rh['measured']}"
-    assert abs(moved[3] - 6.36) < 0.05, f"{moved}"
+    assert abs(rh["active"] - rep["active"] - 1.56) < 0.05, f"{rh['active']}"
+    assert abs(moved[3] - 6.44) < 0.05, f"{moved}"
     assert np.ptp(np.delete(moved, 3)) < 1e-9 and abs(
             moved[3] - moved[0] - 8.0) < 1e-9, f"{moved}"
     # negative: per-line rulers follow one raised syllable
@@ -940,10 +1043,10 @@ def test_session_gain_is_one_gain():
     d_off = rr["clips"][9]["offset"] - rep["clips"][9]["offset"]
     _note("a syllable up 6 dB: short_loud, active_loud, the set, offset",
             f"{d_short:.2f}, {d_act:.2f}, {d_set:.2f}, {d_off:.2f}",
-            "5.51, 2.05, 0.42, 1.63")
+            "5.51, 2.05, 0.42, 1.68")
     assert abs(d_short - 5.51) < 0.1 and abs(d_act - 2.05) < 0.1, (
             f"{d_short} {d_act}")
-    assert abs(d_set - 0.42) < 0.05 and abs(d_off - 1.63) < 0.1, (
+    assert abs(d_set - 0.42) < 0.05 and abs(d_off - 1.68) < 0.05, (
             f"{d_set} {d_off}")
     # the ceiling: the gain stops under it and the report says so
     gp, rp = loud.session_gain(lines, sr, target=-6.0)
@@ -955,8 +1058,49 @@ def test_session_gain_is_one_gain():
     assert -1.0 - 1e-6 < top <= -1.0 and abs(rp["peak_db"] - top) < 1e-9
     assert rp["shortfall"] > 5.0, f"{rp}"
     assert rp["shortfall"] == -6.0 - rp["achieved"]
-    for bad, kw in (([np.zeros(48000)], {}), ([_burst(0.1)], {}),
-            (lines, dict(target=float("nan"))), (lines[0], {})):
+    # ... wherever the ceiling is put
+    g3, r3 = loud.session_gain(lines, sr, target=-6.0, peak_db=-3.0)
+    top = max(loud.true_peak_db(files.gain_db(x, g3), sr) for x in lines)
+    assert abs(gp - g3 - 2.0) < 1e-9 and r3["limited_by_peak"], f"{g3}"
+    assert -3.0 - 1e-6 < top <= -3.0 and abs(r3["peak_db"] - top) < 1e-9
+    # the threshold and the channel reading are the caller's, and the
+    # report states the threshold it used
+    _, r50 = loud.session_gain(lines, sr, rel_db=50.0)
+    assert r50["rel_db"] == 50.0 and r50["secs"] > rep["secs"] + 0.2
+    assert r50["measured"] == loud.session_loud(lines, sr, rel_db=50.0)
+    assert abs(r50["measured"] - base + 0.198) < 0.03, f"{r50['measured']}"
+    assert abs(r50["clips"][2]["active"]
+            - loud.active_loud(lines[2], sr, rel_db=50.0)) < 1e-9
+    gd, _ = loud.session_gain(lines, sr, target=-30.0)
+    gs, rs = loud.session_gain(lines, sr, target=-30.0, mono_as="single")
+    assert abs(gs - gd - 3.0103) < 1e-4 and not rs["limited_by_peak"]
+    assert rs["measured"] == loud.session_loud(lines, sr, mono_as="single")
+    assert abs(rs["clips"][2]["active"]
+            - loud.active_loud(lines[2], sr, mono_as="single")) < 1e-9
+    # under 3 s of sound the report says so: six lines hold 2.83 s
+    # and seven 3.23
+    _, r6 = loud.session_gain(lines[:6], sr)
+    _, r7 = loud.session_gain(lines[:7], sr)
+    assert r6["short"] is True and abs(r6["secs"] - 2.83) < 0.05, f"{r6}"
+    assert r7["short"] is False and abs(r7["secs"] - 3.23) < 0.05, f"{r7}"
+    # no reading, and which of the two reasons: nothing to read, or
+    # sound that the set's -70 LUFS gate drops (each line of it has a
+    # reading on active_loud, which has no such gate)
+    quiet = [files.gain_db(x, -75.0 - loud.active_loud(x, sr))
+            for x in lines]
+    for bad, said, unsaid in (([np.zeros(48000)], "silent", "gate"),
+            ([_burst(0.1)], "400 ms", "gate"),
+            (quiet, "at -75.0 LUFS and no 400 ms of it passes the -70 LUFS "
+                "gate", "silent")):
+        try:
+            loud.session_gain(bad, sr)
+        except ValueError as e:
+            assert said in str(e) and unsaid not in str(e), f"{e}"
+            continue
+        raise AssertionError("session_gain read a set with no reading")
+    assert abs(loud.session_gain([files.gain_db(x, 10.0) for x in quiet],
+            sr)[1]["active"] + 65.0) < 1e-9
+    for bad, kw in ((lines, dict(target=float("nan"))), (lines[0], {})):
         try:
             loud.session_gain(bad, sr, **kw)
         except ValueError:
@@ -966,15 +1110,20 @@ def test_session_gain_is_one_gain():
 
 def test_normalize_active_mode():
     """normalize(mode="active") levels one short clip by the sound in
-    it. Negative: integrated has no reading for it."""
+    it, on the channel reading asked for. Negative: integrated has
+    no reading for it."""
     sr = 48000
     clip = _in_silence(_burst(0.1, amp=0.05), 0.07, 0.11)
     y, rep = loud.normalize(clip, sr, -20.0, mode="active")
     assert rep["mode"] == "active" and rep["short"] is True
     assert abs(loud.active_loud(y, sr) + 20.0) < 1e-9, f"{rep}"
     assert abs(rep["gain_db"] - (-20.0 - loud.active_loud(clip, sr))) < 1e-9
-    same, rep = loud.normalize(clip, sr, rep["measured"], mode="active")
-    assert rep["gain_db"] == 0.0 and np.array_equal(same, clip)
+    same, r0 = loud.normalize(clip, sr, rep["measured"], mode="active")
+    assert r0["gain_db"] == 0.0 and np.array_equal(same, clip)
+    # the channel reading is the caller's here too
+    y, one = loud.normalize(clip, sr, -20.0, mode="active", mono_as="single")
+    assert abs(one["gain_db"] - rep["gain_db"] - 3.0103) < 1e-4, f"{one}"
+    assert abs(loud.active_loud(y, sr, mono_as="single") + 20.0) < 1e-9
     try:
         loud.normalize(clip, sr, -20.0)
     except ValueError:
@@ -996,37 +1145,81 @@ def _click(kind: str, dur: float, hz: float = 1000.0, seed: int = 0):
     return 0.25 * np.sin(2 * np.pi * hz * t) * 10.0 ** (-3.0 * t / dur)
 
 
+def _stops_at_the_end(x: np.ndarray) -> float:
+    """The negative control of the click test: short_loud() written
+    from the printed table with nothing appended, so the reading
+    ends at the clip's last sample."""
+    a = 1.0 - np.exp(-1.0 / (0.125 * 48000))
+    return -0.691 + 10 * np.log10(
+            lfilter([a], [1.0, a - 1.0], _k_power_ref(x, 2.0)).max())
+
+
 def test_short_loud_and_event_energy_rank_clicks_alike():
-    """Up to 50 ms short_loud reads a near-constant offset over
-    event_energy (8.19 to 9.02 dB here, and 8.01 for 2 ms of 200 Hz,
-    a one-sided pulse the high-pass spreads), so the two put clicks
-    in the same order. Negative:
-    past 50 ms the offset is no constant, and an 800 ms sound with
-    the energy of the loudest click is first of nine on one ruler
-    and sixth on the other."""
+    """Up to 50 ms short_loud reads event_energy plus an offset that
+    falls with the length of the click, from 9.01 dB at 1 ms to 8.19
+    at 50 (closed form), so the two put clicks more than that
+    0.82 dB apart in energy in one order. Identity: a gain and the
+    silence round a click move no offset, on every click here.
+    Negatives: a ruler that stops at the last sample reads a low
+    click cut tight up to 2.35 dB under the same click in silence;
+    clicks of 50 and 1 ms set 0.5 dB apart in energy rank opposite
+    ways; past 50 ms the offset is no constant, and an 800 ms sound
+    with the energy of the loudest click is first of nine on one
+    ruler and sixth on the other."""
     sr = 48000
     durs = (0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.05)
     clicks = [_click(kind, d, hz) for d in durs for kind, hz in (
             ("tone", 200.0), ("tone", 1000.0), ("tone", 4000.0),
             ("noise", 0.0), ("decay", 200.0), ("decay", 1000.0),
             ("decay", 4000.0))]
-    off = [loud.short_loud(x, sr) - loud.event_energy(x, sr) for x in clicks]
-    longer = [loud.short_loud(x, sr) - loud.event_energy(x, sr)
-            for x in (_burst(0.1), _burst(0.2), _burst(0.8))]
-    _note("short_loud - event_energy on 49 clicks of 1 to 50 ms",
-            f"{min(off):.2f} to {max(off):.2f}, all but one from "
-            f"{sorted(off)[1]:.2f}", "7.9 to 9.1 dB, from 8.1")
+    # low clicks, whose high-pass ring outlasts them
+    low = [_burst(d, hz=hz) for d, hz in ((0.005, 60.0), (0.01, 40.0),
+            (0.005, 100.0), (0.008, 60.0), (0.05, 40.0))]
+
+    def gap(x):
+        return loud.short_loud(x, sr) - loud.event_energy(x, sr)
+
+    off = [gap(x) for x in clicks + low]
+    longer = [gap(x) for x in (_burst(0.1), _burst(0.2), _burst(0.8))]
+    lo, hi = (10 * np.log10((1 - np.exp(-d / 0.125)) / d)
+            for d in (0.05, 0.001))
+    _note("short_loud - event_energy on 54 clicks of 1 to 50 ms, low ones",
+            f"{min(off):.2f} to {max(off):.2f}, {min(off[49:]):.2f} to "
+            f"{max(off[49:]):.2f}", f"{lo:.2f} to {hi:.2f} +/- 0.01 dB")
     _note("the same at 100, 200 and 800 ms",
             [round(v, 2) for v in longer], "under 7.9 (fail)")
-    assert 7.9 < min(off) and max(off) < 9.1, f"{min(off)} {max(off)}"
-    assert sorted(off)[1] > 8.1, f"{sorted(off)[:3]}"
+    assert lo - 0.01 < min(off) and max(off) < hi + 0.01, (
+            f"{min(off)} {max(off)}")
+    assert abs(lo - 8.19) < 0.005 and abs(hi - 9.01) < 0.005, f"{lo} {hi}"
     assert max(longer) < 7.9 and longer[2] < 1.5, f"{longer}"
     # closed form for a burst of T: 10 log10((1 - exp(-T / 0.125)) / T)
     for d in (0.005, 0.05):
         x = _click("noise", d)
         want = 10 * np.log10((1 - np.exp(-d / 0.125)) / d)
-        got = loud.short_loud(x, sr) - loud.event_energy(x, sr)
-        assert abs(got - want) < 0.05, f"{d}: {got} {want}"
+        assert abs(gap(x) - want) < 0.05, f"{d}: {gap(x)} {want}"
+    # identity: a gain and the silence round a click move no offset
+    moved = [max(abs(gap(files.gain_db(x, -12.0)) - d),
+            abs(gap(_in_silence(x, 0.3, 0.2)) - d),
+            abs(loud.short_loud(_in_silence(x, 0.3, 0.2), sr)
+                - loud.short_loud(x, sr)))
+            for x, d in zip(clicks + low, off, strict=True)]
+    # negative: the ruler that stops at the last sample is this one
+    # for a click inside silence, and reads a click cut tight lower
+    ends = [(_stops_at_the_end(_in_silence(x, 0.3, 0.2)),
+            _stops_at_the_end(x)) for x in clicks + low]
+    same = max(abs(a - loud.short_loud(x, sr))
+            for (a, _), x in zip(ends, clicks + low, strict=True))
+    under = [a - b for a, b in ends]
+    _note("silence round a click moves the offset; a ruler that stops at "
+            "the last sample: most over the 49, over the low ones",
+            f"{max(moved):.1e}; {max(under[:49]):.2f}, {max(under[49:]):.2f}",
+            "< 1e-9; 0.84, 2.35 dB (fail)")
+    assert max(moved) < 1e-9 and same < 1e-9, f"{max(moved)} {same}"
+    assert abs(max(under[:49]) - 0.84) < 0.05 and int(
+            np.argmax(under[:49])) == 7, f"{under[:49]}"    # 2 ms of 200 Hz
+    assert abs(max(under[49:]) - 2.35) < 0.05 and int(
+            np.argmax(under)) == 50, f"{under[49:]}"        # 10 ms of 40 Hz
+    assert sum(v > 0.1 for v in under[:49]) == 4 and min(under) > -1e-9
     # so clicks 1.5 dB apart in energy keep their order on both
     pick = [clicks[k] for k in (3, 44, 12, 30, 22, 8, 47, 17)]
     ranked = [files.gain_db(x, 1.5 * k - loud.event_energy(x, sr))
@@ -1034,6 +1227,20 @@ def test_short_loud_and_event_energy_rank_clicks_alike():
     by_e = np.argsort([loud.event_energy(x, sr) for x in ranked])
     by_s = np.argsort([loud.short_loud(x, sr) for x in ranked])
     assert list(by_e) == list(by_s) == list(range(8)), f"{by_e} {by_s}"
+    # ... and closer than the 0.82 dB the offset spans, length can
+    # decide: a 50 ms click with 0.5 dB more energy than a 1 ms one
+    # reads lower on short_loud, and with 0.9 dB more, higher
+    apart = []
+    for more in (0.5, 0.9):
+        a, b = (files.gain_db(x, e - loud.event_energy(x, sr))
+                for x, e in ((_click("tone", 0.05), -30.0),
+                    (_click("tone", 0.001), -30.0 - more)))
+        apart.append(loud.short_loud(a, sr) - loud.short_loud(b, sr))
+    _note("50 ms click 0.5 and 0.9 dB over a 1 ms one in energy: on "
+            "short_loud", [round(v, 2) for v in apart], "-0.30, +0.10")
+    assert abs(hi - lo - 0.82) < 0.005, f"{hi - lo}"
+    assert abs(apart[0] + 0.30) < 0.02 and abs(apart[1] - 0.10) < 0.02, (
+            f"{apart}")
     # negative: an 800 ms tone with the energy of the loudest click
     bed = _burst(0.8)
     bed = files.gain_db(bed, 0.5 + loud.event_energy(ranked[-1], sr)
@@ -1042,12 +1249,6 @@ def test_short_loud_and_event_energy_rank_clicks_alike():
     assert int(np.argmax([loud.event_energy(x, sr) for x in both])) == 8
     place = list(np.argsort([loud.short_loud(x, sr) for x in both])).index(8)
     assert place == 3, f"{place}"       # five clicks read louder
-    # identity: a gain and the silence round a click move no offset
-    x = clicks[10]
-    d0 = loud.short_loud(x, sr) - loud.event_energy(x, sr)
-    for y in (files.gain_db(x, -12.0), _in_silence(x, 0.3, 0.2)):
-        d = loud.short_loud(y, sr) - loud.event_energy(y, sr)
-        assert abs(d - d0) < 1e-6, f"{d - d0}"
 
 
 # ------------------------------------------------------------- true peak
