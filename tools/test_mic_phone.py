@@ -6,11 +6,13 @@ capability has a known answer (the table itself, a closed form, the
 Fourier series of the nonlinearity, a simulated recording of a known
 curve), a negative control that must fail the same check (the wall
 profiles of loud.PROFILES, a filter a quarter as long, constants
-fitted to the wrong kind of filter, a plain gain, a reading that
-skips the clock correction or keeps the bands under the room), and
-an identity (a flat curve, a muted path, a gain, the test signal as
-its own recording). Signals are synthetic and at most six seconds
-long, the 24-second test signal of the measuring tool apart.
+fitted to the wrong kind of filter, a plain gain, the harmonics
+with the band they were made from left in, a reading that skips the
+clock correction or keeps the bands under the room, a recording
+with its clicks gone), and an identity (a flat curve, a muted path,
+a gain, the test signal as its own recording). Signals are synthetic
+and at most six seconds long, the 24-second test signal of the
+measuring tool apart.
 Nothing is written outside a temporary directory, and no test needs
 ffmpeg. Run as a script, each PASS is followed by what was measured
 beside its target.
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import traceback
 import unittest
+import warnings
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,7 +38,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import mic_phone_measure as measure  # noqa: E402
 
-from loam.mic import files, loud, phone  # noqa: E402
+from loam.mic import files, loud, phone, rulers  # noqa: E402
 
 # The four tables, typed here a second time so that the control does
 # not read the constants it is checking: Hz, typical, thin, full,
@@ -203,9 +206,20 @@ def _recording(ppm: float = 0.0, delay_s: float = 0.0, room_db=None,
 
 
 @lru_cache(maxsize=16)
-def _read(drift: bool = True, keep_db: float = 10.0, **kw) -> dict:
-    """analyse() of a simulated recording; kw is _recording's."""
-    return measure.analyse(_recording(**kw), SR, drift=drift, room_db=keep_db)
+def _read(drift: bool = True, keep_db=None, **kw) -> dict:
+    """analyse() of a simulated recording; kw is _recording's.
+    keep_db None is the tool's own threshold, not passed at all."""
+    opt = {} if keep_db is None else dict(room_db=keep_db)
+    return measure.analyse(_recording(**kw), SR, drift=drift, **opt)
+
+
+def _noise(n: int, db: float, seed: int, lo: float = 0.0, hi: float = 1e9,
+        slope: float = 0.0) -> np.ndarray:
+    """Noise at db dBFS RMS between lo and hi Hz, its amplitude
+    falling as f ** slope: white as it stands."""
+    with np.errstate(divide="ignore"):
+        return 10 ** (db / 20) / 0.1 * _shaped(lambda f: np.where(
+                (f >= max(lo, 1.0)) & (f <= hi), f ** slope, 0.0), n, seed)
 
 
 def _band_levels(curve: str = "typical") -> np.ndarray:
@@ -287,6 +301,16 @@ def test_curves_are_the_tables():
             dict(db=FLAT["db"], below=float("nan"), above=0.0)):
         _raises(ValueError, phone.curve_db, 1000.0, bad)
     _raises(ValueError, phone.curve_db, -1.0)
+    # a curve that rises without end toward 0 Hz is refused by name,
+    # by every door, before it can make a filter of NaN
+    up = dict(db=FLAT["db"], below=-6.0, above=0.0)
+    for fn, args in ((phone.curve_db, (0.0, up)), (phone.fir, (SR, up)),
+            (phone.speaker, (np.ones(8), SR, up)),
+            (phone.loss, (_tone(500.0), SR, up))):
+        assert "slope below" in _raises(ValueError, fn, *args), fn.__name__
+    # ... and the same slope the other way round is a curve like any
+    assert np.isfinite(phone.speaker(np.ones(8), SR,
+            dict(db=FLAT["db"], below=6.0, above=-6.0))).all()
 
 
 def _fir_error(sr: int, name: str, taps: int = 4096) -> float:
@@ -350,7 +374,35 @@ def test_fir_reproduces_the_table():
     # cached, read-only, and the same numbers each time
     assert phone.fir(48000, "typical") is h and not h.flags.writeable
     assert phone.fir(48000, dict(phone.CURVES["typical"])) is h
+    # ... also for a curve with bands not measured, however they are
+    # written: None as JSON gives it, NaN, or one of each
+    part = phone.CURVES["typical"]["db"][2:]
+    forms = [dict(db=a + part, below=12.0, above=24.0) for a in (
+            (None, None), (float("nan"), np.nan), (None, np.float64("nan")))]
+    forms.append(json.loads(json.dumps(forms[0])))
+    one = phone.fir(48000, forms[0])
+    assert all(phone.fir(48000, c) is one for c in forms) and one is not h
+    before = phone._fir.cache_info().misses
+    for c in forms:
+        phone.speaker(np.ones(16), 48000, c)
+        phone.loss(_tone(500.0), 48000, c)
+    assert phone._fir.cache_info().misses == before
+    assert len({phone._curve(c) for c in forms}) == 1
     assert len(phone.fir(44100, "thin", 512)) == 512
+    # the floor the curve is held above: far enough down that the
+    # filter follows the slope under the table, and holds 0 Hz
+    f = np.array([0.0, 5.0, 10.0, 20.0])
+    _, low = freqz(h, worN=f, fs=48000)
+    low = 20 * np.log10(np.abs(low))
+    want = phone.curve_db(f[1:])
+    _note("typical at 48 kHz, filter at 0, 5, 10, 20 Hz; the curve at 5, "
+            "10, 20 Hz", f"{np.round(low, 1).tolist()}; "
+            f"{np.round(want, 1).tolist()}",
+            "-115.0, -89.5, -78.0, -65.9; -89.9, -77.9, -65.9")
+    assert np.abs(low[1:] - want).max() < 0.5 and -125.0 < low[0] < -105.0
+    assert phone.FIR_FLOOR_DB == -150.0
+    assert min(phone.curve_db(0.21, n) for n in NAMES) > -150.0
+    assert min(phone.curve_db(0.20, n) for n in NAMES) < -150.0
     for bad in (1, 4096.5, -4):
         _raises(ValueError, phone.fir, 48000, "typical", bad)
     _raises(ValueError, phone.fir, 44100.5)
@@ -379,13 +431,25 @@ def test_speaker_is_identity_on_a_flat_curve():
     ref = np.convolve(x[:3000], phone.fir(SR, "typical"))
     assert len(y) == len(ref) and np.abs(y - ref).max() < 1e-12
     # a click stays where it was: nothing arrives before it, and its
-    # peak is the filter's second tap, one sample on
+    # peak is the filter's largest tap: the second at 48 kHz, one
+    # sample on, and further on in samples (not in time) at the rates
+    # where the filter is longer
     click = np.zeros(2000)
     click[700] = 1.0
-    y = phone.speaker(click, SR)
-    assert int(np.argmax(np.abs(y))) == 701 and np.abs(y[:700]).max() < 1e-12
-    assert all(int(np.argmax(np.abs(phone.fir(sr, n)))) <= 1
-            for sr in (16000, 44100, 48000) for n in NAMES)
+    late = {}
+    for sr in (8000, 16000, 44100, 48000, 96000, 192000):
+        y = phone.speaker(click, sr)
+        late[sr] = int(np.argmax(np.abs(y))) - 700
+        assert np.abs(y[:700]).max() < 1e-12, sr
+        taps = {int(np.argmax(np.abs(phone.fir(sr, n, phone._taps(sr)))))
+                for n in NAMES}
+        assert late[sr] in taps and max(taps) - min(taps) <= 1, (sr, taps)
+    _note("a click's peak, samples after the click, at 8, 16, 44.1, 48, 96, "
+            "192 kHz", list(late.values()), "1, 0, 1, 1, 3, 7")
+    assert list(late.values()) == [1, 0, 1, 1, 3, 7], late
+    us = [1e6 * late[sr] / sr for sr in (44100, 48000, 96000, 192000)]
+    assert 20.0 < min(us) and max(us) < 42.0, us
+    assert int(np.argmax(np.abs(phone.fir(192000, "moderate", 16384)))) == 8
     # no gain behind the caller: a tone at 2 kHz, where typical reads
     # +0.8 dB, comes out 0.8 dB up
     t = _tone(2000.0)
@@ -621,8 +685,9 @@ def test_virtual_bass_recovers_a_thud():
     y, r = phone.virtual_bass(x, SR)
     _note("80 Hz body, defaults: recovered, added, loss before and after",
             f"{r['recovered']:.2f}, {r['added']:.2f}, {r['loss_before']:.2f}, "
-            f"{r['loss_after']:.2f}", "23.54, 2.05, 39.98, 18.49")
-    assert abs(r["recovered"] - 23.54) < 0.1 and abs(r["added"] - 2.05) < 0.05
+            f"{r['loss_after']:.2f}", "23.51, 1.99, 39.98, 18.45")
+    assert abs(r["recovered"] - 23.51) < 0.05 and abs(r["added"] - 1.99) < 0.03
+    assert abs(r["loss_after"] - 18.45) < 0.05
     assert abs(r["loss_before"] - 39.98) < 0.05
     assert set(r) == {"recovered", "added", "loss_before", "loss_after",
             "low_db"}
@@ -658,16 +723,16 @@ def test_virtual_bass_recovers_a_thud():
     rec = [round(s["recovered"], 1) for s in sweep]
     add = [round(s["added"], 2) for s in sweep]
     _note("drive 1, 2, 4, 8, 12: recovered; added", f"{rec}; {add}",
-            "5.1, 11.0, 18.9, 26.3, 29.5; 0.06, 0.22, 1.01, 2.96, 4.29")
+            "5.1, 10.9, 18.9, 26.3, 29.5; 0.03, 0.18, 0.96, 2.90, 4.23")
     assert rec == sorted(rec) and add == sorted(add)
-    assert rec == [5.1, 11.0, 18.9, 26.3, 29.5], rec
-    assert np.abs(np.array(add) - (0.06, 0.22, 1.01, 2.96, 4.29)).max() < 0.03
+    assert rec == [5.1, 10.9, 18.9, 26.3, 29.5], rec
+    assert np.abs(np.array(add) - (0.03, 0.18, 0.96, 2.90, 4.23)).max() < 0.02
     # keep_low=False: the same harmonics and less level full range
     _, bare = phone.virtual_bass(x, SR, keep_low=False)
     _note("keep_low=False: recovered, added",
-            f"{bare['recovered']:.2f}, {bare['added']:.2f}", "23.52, -2.29")
+            f"{bare['recovered']:.2f}, {bare['added']:.2f}", "23.50, -2.36")
     assert abs(bare["recovered"] - r["recovered"]) < 0.1
-    assert -2.6 < bare["added"] < -2.0
+    assert -2.5 < bare["added"] < -2.2
     # on another phone
     _, thin = phone.virtual_bass(x, SR, curve="thin")
     assert abs(thin["loss_before"] - phone.loss(x, SR, "thin")) < 1e-9
@@ -680,8 +745,8 @@ def test_virtual_bass_recovers_a_thud():
     # ... and nothing at all before the split's half-length, 14.6 ms
     assert np.abs(y[:on - 699]).max() < 1e-12
     _note("output before the onset, dB re peak: last 1 ms; earlier than 9 ms",
-            f"{last:.1f}; {early:.1f}", "-20.7; under -60")
-    assert -22.0 < last < -19.5 and early < -60.0
+            f"{last:.1f}; {early:.1f}", "-23.4; -66.4, under -60")
+    assert -24.5 < last < -22.5 and early < -60.0
 
 
 def test_virtual_bass_harmonics():
@@ -715,8 +780,8 @@ def test_virtual_bass_harmonics():
     # negative control: a symmetric nonlinearity makes no even harmonic
     even, odd = lines[1.0][0::2], lines[1.0][1::2]
     _note("blend 1: loudest even harmonic, quietest odd",
-            f"{max(even):.0f}, {min(odd):.1f}", "under -250; above -35")
-    assert max(even) < -250.0 and min(odd) > -35.0
+            f"{max(even):.0f}, {min(odd):.1f}", "-240, under -200; above -35")
+    assert max(even) < -200.0 and min(odd) > -35.0
     assert min(lines[0.5][0::2]) > -45.0     # where blend 0.5 has them
 
 
@@ -757,8 +822,8 @@ def test_virtual_bass_identities():
     y, r = phone.virtual_bass(t, SR)
     left = 10 * np.log10(np.sum((y[:len(t)] - t) ** 2) / np.sum(t * t))
     _note("1 kHz tone: what the stage adds, re the tone; recovered",
-            f"{left:.1f} dB; {r['recovered']:.5f} LU", "-94.4; 0.0002")
-    assert left < -90.0 and abs(r["recovered"]) < 1e-3 and r["low_db"] < -100.0
+            f"{left:.1f} dB; {r['recovered']:.1e} LU", "-132.7; 0 within 1e-6")
+    assert left < -130.0 and abs(r["recovered"]) < 1e-6 and r["low_db"] < -100.0
     # a gain goes straight through: the output scales, the report stays
     b = _body(80.0)
     y1, r1 = phone.virtual_bass(b, SR)
@@ -774,8 +839,23 @@ def test_virtual_bass_identities():
     y, _ = phone.virtual_bass(n, SR)
     end = 20 * np.log10(np.abs(y[-16:]).max() / np.abs(y).max() + 1e-300)
     _note("noise cut dead: last 16 samples of the tail re peak", f"{end:.0f} dB",
-            "-95, under -80")
+            "-123, under -80")
     assert len(y) == len(n) + 1339 and end < -80.0, end
+    # silence after a sound all but leaves it alone. The envelope of
+    # step 4 is a transform of the whole clip, read with as much
+    # silence again behind it; a tone cut dead at both ends is the
+    # worst case, a sound that decays the best
+    moved = []
+    for v in (0.5 * np.sin(2 * np.pi * 100.0 * np.arange(SR // 2) / SR + 1.0),
+            np.array(b)):
+        y, _ = phone.virtual_bass(v, SR)
+        far, _ = phone.virtual_bass(np.concatenate([v, np.zeros(SR)]), SR)
+        moved.append(20 * np.log10(np.abs(far[:len(y)] - y).max()
+                / np.abs(y).max()))
+    _note("a second of silence after a 100 Hz tone cut dead; after the "
+            "80 Hz body: the output moves, re its peak",
+            f"{moved[0]:.1f}, {moved[1]:.1f} dB", "-68.5, -108.0")
+    assert moved[0] < -60.0 and moved[1] < -100.0, moved
     # at another rate the tail is the same time
     assert len(phone.virtual_bass(n[:4000], 16000)[0]) == 4000 + 447
     # silence and no samples
@@ -791,6 +871,118 @@ def test_virtual_bass_identities():
             dict(gain_db=float("inf")), dict(gain_db=float("nan")),
             dict(curve="fat")):
         _raises(ValueError, phone.virtual_bass, b, SR, **kw)
+
+
+def _unstripped(x: np.ndarray) -> np.ndarray:
+    """virtual_bass at its defaults with step 4 left out: the
+    nonlinearity's output band-passed as it is, the low band's own
+    frequencies still in it. Written out here from the low band the
+    split returns."""
+    both, _ = phone.virtual_bass(x, SR, gain_db=float("-inf"))
+    high, _ = phone.virtual_bass(x, SR, gain_db=float("-inf"), keep_low=False)
+    low = both - high
+    peak = np.abs(low).max()
+    t = np.tanh(6.0 / peak * low)
+    sos = butter(4, (300.0, 1000.0), "band", fs=SR, output="sos")
+    return both + peak * 10 ** (10.0 / 20) * sosfilt(sos,
+            0.5 * t + 0.5 * np.minimum(t, 0.0))
+
+
+def test_virtual_bass_keeps_the_fundamental():
+    """What the stage adds is harmonics: a sound's own frequencies
+    keep their level, also between fc and the band's lower edge,
+    where the low band and the band-pass overlap. With the low band
+    left in the harmonics, they do not."""
+    def own(y, x, hz):
+        return _line_db(y[SR // 2:SR // 2 + SR], hz) - _line_db(
+                x[SR // 2:SR // 2 + SR], hz)
+
+    def harmless(moved: float, r: tuple) -> bool:
+        """The sound's own frequency where it was, and the sound no
+        quieter for the stage, on the phone or off it."""
+        return abs(moved) < 0.01 and min(r) > -0.001
+
+    # known answer: steady tones through the overlap
+    rows = {}
+    for hz in (200.0, 250.0, 275.0, 290.0, 300.0, 310.0, 320.0, 330.0,
+            385.0, 1000.0):
+        t = _tone(hz, secs=2.0)
+        y, r = phone.virtual_bass(t, SR)
+        left = 10 * np.log10(np.sum((y[:len(t)] - t) ** 2) / np.sum(t * t))
+        old = _unstripped(t)
+        rows[hz] = (own(y, t, hz), r["recovered"], r["added"], left,
+                own(old, t, hz)) + _rise(t, old)
+        assert harmless(rows[hz][0], rows[hz][1:3]), (hz, rows[hz])
+    _note("tones at 200, 300, 310, 330 Hz: own line moved, dB; recovered; "
+            "added", [tuple(round(float(v), 3) for v in rows[hz][:3])
+                    for hz in (200.0, 300.0, 310.0, 330.0)],
+            "0.000 each; 16.35, 3.07, 1.34, 0.08; 3.13, 0.16, 0.06, 0.00")
+    assert max(abs(v[0]) for v in rows.values()) < 0.001
+    for hz, want in ((200.0, 16.35), (300.0, 3.07), (330.0, 0.08)):
+        assert abs(rows[hz][1] - want) < 0.05, (hz, rows[hz])
+    # ... and from 1.4 fc up the stage adds nothing at all
+    _note("385 Hz and 1 kHz: what the stage adds, re the tone",
+            f"{rows[385.0][3]:.1f}, {rows[1000.0][3]:.1f} dB",
+            "-78.5, -132.7")
+    assert rows[385.0][3] < -78.0 and rows[1000.0][3] < -130.0
+    # negative control: the same harmonics with the low band left in
+    # them. Its own frequency comes back through the band-pass turned
+    # against the tone
+    _note("the low band left in, 290, 300, 310 Hz: own line moved; rise on "
+            "the phone, full range", [tuple(round(float(v), 2)
+                    for v in rows[hz][4:]) for hz in (290.0, 300.0, 310.0)],
+            "(-6.94, 4.10, -5.36), (-5.22, 1.23, -4.71), (-3.09, -0.70, -2.98)")
+    for hz in (275.0, 290.0, 300.0, 310.0, 320.0):
+        assert not harmless(rows[hz][4], rows[hz][5:]), (hz, rows[hz])
+    assert abs(rows[300.0][4] + 5.22) < 0.1 and abs(rows[300.0][6] + 4.71) < 0.1
+    assert abs(rows[310.0][5] + 0.70) < 0.1
+    # a note: a fundamental in the overlap and two harmonics above
+    # it, 6 and 12 dB down. The fundamental stays; the harmonics made
+    # for it land on its own, and add to them or take from them by
+    # their phase, so the note may come out quieter: the register
+    seen = {}
+    for hz, third in ((300.0, 1.0), (300.0, -1.0), (310.0, 1.0)):
+        note = np.array(_tone(hz, secs=2.0)) + 0.5 * _tone(2 * hz, secs=2.0) \
+                + third * 0.25 * _tone(3 * hz, secs=2.0)
+        y, r = phone.virtual_bass(note, SR)
+        seen[hz, third] = (r["recovered"], own(y, note, 3 * hz))
+        assert abs(own(y, note, hz)) < 0.001, (hz, third)
+        assert own(_unstripped(note), note, hz) < -3.0, hz
+    _note("300 Hz note, third harmonic in sine phase and reversed: "
+            "recovered, LU; its third harmonic moved, dB",
+            [tuple(round(float(v), 2) for v in seen[300.0, k])
+                    for k in (1.0, -1.0)], "(-0.81, -3.46), (1.95, 4.09)")
+    assert abs(seen[300.0, 1.0][0] + 0.81) < 0.1
+    assert abs(seen[300.0, -1.0][0] - 1.95) < 0.1
+    assert abs(seen[300.0, 1.0][1] + 3.46) < 0.1
+    # a quiet tone in the low band beside a loud one: a 250 Hz tone
+    # 40 dB under the 80 Hz body, read where the body has died away
+    quiet = 0.005 * np.sin(2 * np.pi * 250.0 * np.arange(len(_body(80.0))) / SR)
+    mix = _body(80.0) + quiet
+    y, _ = phone.virtual_bass(mix, SR)
+    w = np.hanning(int(0.2 * SR)) * np.exp(-2j * np.pi * 250.0 * np.arange(
+            int(0.2 * SR)) / SR)
+    tail = slice(int(0.45 * SR), int(0.65 * SR))
+
+    def rung(v):
+        return 20 * np.log10(abs(np.sum(v[tail] * w)) / abs(np.sum(
+                mix[tail] * w)))
+
+    _note("a 250 Hz tone 40 dB under the 80 Hz body, after the body: its "
+            "level moved; with the low band left in", f"{rung(y):+.3f}; "
+            f"{rung(_unstripped(mix)):+.2f} dB", "0.00; +8.85")
+    assert abs(rung(y)) < 0.01 and rung(_unstripped(mix)) > 8.0
+    # identity: the factor taken out is 1 where tanh is a straight
+    # line and 4 / (pi z) where it is a square wave
+    z = np.array([0.0, 1e-4, 1.0, 6.0, 200.0])
+    g = phone._sine_gain(z)
+    _note("what tanh keeps of a sine of amplitude 1, 6, 200",
+            np.round(g[2:], 4).tolist(), "0.8117, 0.2097, 4 / (200 pi)")
+    assert g[0] == 1.0 and abs(g[1] - 1.0) < 1e-8 and np.all(np.diff(g) < 0.0)
+    assert abs(g[4] * 200.0 * np.pi / 4.0 - 1.0) < 1e-3
+    th = (np.arange(4096) + 0.5) * 2 * np.pi / 4096
+    series = 2 * np.mean(np.tanh(6.0 * np.sin(th)) * np.sin(th)) / 6.0
+    assert abs(g[3] - series) < 1e-9, (g[3], series)
 
 
 # -------------------------------------------------- the measuring tool
@@ -906,6 +1098,11 @@ def test_measure_recovers_a_known_curve():
             "100 to 315 Hz; 3.6, 4.5, 6.0, 8.9 dB, all under 10")
     assert list(HZ[~kept]) == [100.0, 125.0, 160.0, 200.0, 250.0, 315.0]
     assert np.all(over[~kept][2:] < 10.0) and np.all(over[kept] >= 10.0)
+    # ... by the tool's own threshold, which this reading did not
+    # pass: 10 dB, between the 8.9 dB of 315 Hz and the 13.4 of 400 Hz
+    assert measure.ROOM_DB == 10.0 and 8.5 < over[5] < 9.3 < 13.0 < over[6]
+    assert np.array_equal(_read(keep_db=10.0, **kw)["curve"]["db"], db,
+            equal_nan=True)
     # kept: against the curve's own band levels, each band within
     # 0.1 dB plus what noise at its margin can add in phase; against
     # the table, 0.7 dB more loosely (a band level is not the value
@@ -950,10 +1147,17 @@ def test_measure_recovers_a_known_curve():
     for level in (-20.0, -12.0):
         e = runs[level] - (WANT["typical"] - WANT["typical"][MID].mean())
         assert np.nanmax(np.abs(e)) < 1.0, (level, e)
-    # a recording that is not one
+    # a recording that is not one: a room with no signal in it, and
+    # one that stops in the room's silence
     n = len(_recording(**kw))
-    for junk in (_room(n, -20.0, 5), np.array(_recording(**kw)[:SR * 9])):
-        _raises(ValueError, measure.analyse, junk, SR)
+    _raises(ValueError, measure.analyse, _room(n, -20.0, 5), SR)
+    assert "whole test signal" in _raises(ValueError, measure.analyse,
+            np.array(_recording(**kw)[:SR * 9]), SR)
+    # ... and one of which more is asked than it holds: the highest
+    # band stands 67 dB over this room and 1 kHz only 33
+    assert 60.0 < np.nanmax(over) < 70.0 and 30.0 < over[10] < 36.0
+    assert "no sweep stands 60 dB" in _raises(ValueError, measure.analyse,
+            _recording(**kw), SR, room_db=60.0)
 
 
 def test_measure_needs_the_clock_corrected():
@@ -1005,6 +1209,204 @@ def test_measure_gate_shuts_out_a_reflection():
     assert np.nanmax(np.abs(clean)) < 0.03, clean
     assert 0.55 < np.nanmax(np.abs(table)) < 0.7 and np.nanargmax(
             np.abs(table)) == 22
+
+
+def test_measure_drops_a_band_by_its_weaker_reading():
+    """From 630 Hz to 1 kHz the curve is the mean of two readings,
+    and a band is kept only if both stand over the room. A room with
+    noise from 560 to 710 Hz at -26 dBFS: 630 Hz clears it through
+    the gate, and by 7.7 dB only through the long window."""
+    base = _recording(ppm=300.0, delay_s=0.3731)
+    rec = base + _noise(len(base), -26.0, 3, 560.0, 710.0)
+    r = measure.analyse(rec, SR)
+    db, over = np.array(r["curve"]["db"]), np.array(r["over_room_db"])
+    err = db - _band_levels()
+    _note("dropped; 630 Hz over the room; worst band kept",
+            f"{HZ[np.isnan(db)].tolist()}; {over[8]:.1f} dB; "
+            f"{np.nanmax(np.abs(err)):.2f} dB", "100, 125, 630 Hz; 7.7; 0.10")
+    assert list(HZ[np.isnan(db)]) == [100.0, 125.0, 630.0]
+    assert 6.5 < over[8] < 9.0 and np.all(over[np.isfinite(db)] >= 10.0)
+    assert abs(r["drift_ppm"] - 300.0) < 1.0
+    # the bands kept are right, those under 600 Hz too: the long
+    # window is set to the gate's level by 800 Hz and 1 kHz alone
+    assert np.nanmax(np.abs(err)) < 0.15, err
+    # negative control: read anyway, 630 Hz is out, and it takes the
+    # level of every band under it along
+    raw = np.array(measure.analyse(rec, SR, room_db=-np.inf)["curve"]["db"]
+            ) - _band_levels()
+    _note("read anyway: 630 Hz; the bands from 160 to 500 Hz",
+            f"{raw[8]:+.2f}; {np.round(raw[2:8], 2).tolist()}",
+            "+1.30; -0.46 each, 500 Hz -0.60")
+    assert raw[8] > 1.0 and np.all(raw[2:8] < -0.3), raw
+    # identity: without that noise the same recording keeps the band
+    assert np.isfinite(_read(ppm=300.0, delay_s=0.3731)["curve"]["db"][8])
+
+
+def test_measure_at_another_rate_seed_and_lead():
+    """A recording made at 44.1 kHz, a test signal made with another
+    seed, and a long lead-in before a signal played by a fast clock."""
+    truth = _band_levels()
+    # 44.1 kHz: the same curve and the same three gains as at 48 kHz
+    at48 = _read(ppm=300.0, delay_s=0.3731)
+    y = files.resample(_recording(ppm=300.0, delay_s=0.3731), SR, 44100)
+    r = measure.analyse(y, 44100)
+    worst = np.nanmax(np.abs(np.array(r["curve"]["db"]) - truth))
+    gains = [a["gain_db"] - b["gain_db"]
+            for a, b in zip(r["runs"], at48["runs"], strict=True)]
+    _note("recorded at 44.1 kHz: offset; worst band; run gains re those at "
+            "48 kHz", f"{r['drift_ppm']:.2f} ppm; {worst:.3f} dB; "
+            f"{np.round(gains, 4).tolist()}",
+            "300 +/- 1; 0.008; within 0.002 (a density not referred to the "
+            "rate reads -0.37)")
+    assert r["sr"] == 44100 and abs(r["drift_ppm"] - 300.0) < 1.0
+    assert worst < 0.03 and np.abs(gains).max() < 0.01, (worst, gains)
+    for a, b in zip(r["runs"], at48["runs"], strict=True):
+        assert np.nanmax(np.abs(np.array(a["db"]) - np.array(b["db"]))) < 0.1
+    # the seed: the signal of seed 1 read with seed 1 is its own
+    # recording, three runs with no gain; read with seed 0 it is not
+    x = measure.signal(1)[0]
+    mine = measure.analyse(x, SR, seed=1)["runs"]
+    other = measure.analyse(x, SR)["runs"]
+    off = [float(np.abs(run["db"]).max()) for run in other]
+    _note("seed 1 read with seed 1; with seed 0: largest band of each run",
+            f"{max(float(np.abs(run['db']).max()) for run in mine):.1e}; "
+            f"{np.round(off, 2).tolist()} dB", "0; 1.2, 0.91, 0.71")
+    for run in mine:
+        assert abs(run["gain_db"]) < 1e-9 and np.abs(run["db"]).max() < 1e-9
+    assert min(off) > 0.5, off
+    # a clock 1500 ppm slow and 9 s of lead-in: the resampling moves
+    # the first click by 13.5 ms, past the 10 ms the response is
+    # sought in, and the reading follows it
+    y = files.warp(phone.speaker(measure.signal()[0], SR), SR,
+            1.0 / (1.0 + 1500e-6))
+    r = measure.analyse(np.concatenate([np.zeros(9 * SR), y,
+            np.zeros(SR // 4)]), SR)
+    worst = np.nanmax(np.abs(np.array(r["curve"]["db"]) - truth))
+    _note("1500 ppm slow after 9 s: offset; worst band",
+            f"{r['drift_ppm']:.2f} ppm; {worst:.3f} dB", "1500 +/- 1; 0.012")
+    assert abs(r["drift_ppm"] - 1500.0) < 1.0 and worst < 0.05
+    assert 9.0 * 1500e-6 > measure.REACH_S
+
+
+def test_measure_refuses_what_it_cannot_read():
+    """The clock offset is read from two clicks of 1 ms, which a room
+    buries long before it buries the sweep. A recording whose clicks
+    are gone, or under the noise, or too far apart, or which is
+    clipped, is refused, not read wrong."""
+    reach = int(measure.REACH_S * SR)
+    clean = _recording()
+    at = [int(t * SR) for t in (measure.T_CLICK_A, measure.T_CLICK_B)]
+
+    def pair(y, lag=87):
+        """The two stretches round the clicks, the second click made
+        to lie `lag` samples late."""
+        return (y[at[0] - 2 * reach:at[0] + 2 * reach],
+                y[at[1] - 2 * reach - lag:at[1] + 2 * reach - lag])
+
+    # known answer: the lag between the samples, and a correlation of
+    # nearly 1; a reflection is in both clicks and lowers nothing
+    a, b = pair(clean)
+    lag, rho, where = measure._lag(a, b, SR)
+    echo = np.array(clean)
+    echo[240:] += 10 ** (-3 / 20) * clean[:-240]
+    lag_e, rho_e, _ = measure._lag(*pair(echo), SR)
+    _note("clicks 87 samples off their spacing: lag; correlation; with a "
+            "reflection 3 dB under at 5 ms", f"{lag:.3f}; {rho:.3f}; "
+            f"{lag_e:.3f}, {rho_e:.3f}", "87.000; 1.000; 87.000, 1.000")
+    assert abs(lag - 87.0) < 0.01 and abs(lag_e - 87.0) < 0.01
+    assert rho > 0.99 and rho_e > 0.99
+    # ... and the click is where it was put: its high-passed response
+    # peaks as the 1 ms pulse ends
+    assert 2 * reach + 48 <= where <= 2 * reach + 52, where
+    same = measure._lag(a, a, SR)
+    assert abs(same[0]) < 1e-9 and abs(same[1] - 1.0) < 1e-9
+    # thirty rooms of each kind: white noise at four levels, pink at
+    # -20 dBFS, and the 9 dB per octave of _room at full scale.
+    # Believed anyway, most lags read in the loud ones are wrong
+    n = len(a)
+    seen = {}
+    for name, db, slope in (("white -40", -40.0, 0.0), ("white -30", -30.0,
+            0.0), ("white -20", -20.0, 0.0), ("white -12", -12.0, 0.0),
+            ("pink -20", -20.0, -0.5), ("tilted 0", 0.0, -1.5)):
+        room = _noise(60 * n, db, len(seen), 50.0, slope=slope)
+        seen[name] = [measure._lag(a + room[2 * i * n:(2 * i + 1) * n],
+                b + room[(2 * i + 1) * n:(2 * i + 2) * n], SR)[:2]
+                for i in range(30)]
+    right = {k: [rho for lag, rho in v if abs(lag - 87.0) < 1.5]
+            for k, v in seen.items()}
+    wrong = {k: [rho for lag, rho in v if abs(lag - 87.0) >= 1.5]
+            for k, v in seen.items()}
+    _note("lags right of 30, and the lowest correlation of a right one",
+            {k: (len(v), round(min(v), 2)) for k, v in right.items() if v},
+            "white -40: 30, 0.87; white -30: 30, 0.39")
+    _note("wrong lags, and the highest correlation one came with",
+            {k: (len(v), round(max(v), 2)) for k, v in wrong.items() if v},
+            "none in the first two; 13 to 30 in the rest, 0.27 at most")
+    assert len(right["white -40"]) == 30 and min(right["white -40"]) > 0.75
+    assert len(right["white -30"]) == 30 and min(right["white -30"]) < 0.5
+    assert all(len(wrong[k]) > 10 for k in list(seen)[2:]), wrong
+    worst = max(rho for v in wrong.values() for rho in v)
+    assert worst < 0.35, worst
+    # ... and with no click at all, in one stretch or in both
+    room = _noise(120 * n, -30.0, 7)
+    none = max(measure._lag(room[2 * i * n:(2 * i + 1) * n],
+            room[(2 * i + 1) * n:(2 * i + 2) * n], SR)[1] for i in range(60))
+    one = max(measure._lag(a, room[i * n:(i + 1) * n], SR)[1]
+            for i in range(60))
+    _note("noise against noise; a click against noise: highest correlation "
+            "of 60", f"{none:.2f}; {one:.2f}", "0.10; 0.11")
+    assert max(none, one) < 0.25
+    # the gate lies between every wrong lag and the clear room
+    assert max(worst, none, one) < 0.7 * measure.CLICK_RHO
+    assert measure.CLICK_RHO < 0.7 * min(right["white -40"])
+    assert measure._lag(np.zeros(n), b, SR)[1] == 0.0
+    # the whole reading. Clicks gone, or buried: refused by name
+    def refused(rec) -> str:
+        return _raises(ValueError, measure.analyse, rec, SR)
+
+    x = measure.signal()[0]
+    late = np.array(x)
+    late[:int(0.7 * SR)] = 0.0              # a player that fades in
+    bare = np.array(x)
+    for t in at:
+        bare[t:t + 48] = 0.0                # a speaker that passes no pulse
+    pad = np.zeros(SR // 4)
+    hiss = np.concatenate([phone.speaker(bare, SR), pad])
+    hiss = hiss + _noise(len(hiss), -70.0, 5)
+    base = _recording(ppm=300.0, delay_s=0.3731)
+    for rec in (np.concatenate([phone.speaker(late, SR), pad]), hiss,
+            base + _noise(len(base), -16.0, 13),
+            base + _noise(len(base), -20.0, 2, slope=-0.5)):
+        assert "clicks" in refused(rec) and "clock" in refused(rec)
+    # ... while a room the clicks stand clear of is read
+    quiet = measure.analyse(base + _noise(len(base), -40.0, 2), SR)
+    worst = np.nanmax(np.abs(np.array(quiet["curve"]["db"]) - _band_levels()))
+    _note("white room at -40 dBFS: offset; worst band",
+            f"{quiet['drift_ppm']:.1f} ppm; {worst:.2f} dB", "300.0; 0.09")
+    assert abs(quiet["drift_ppm"] - 300.0) < 1.0 and worst < 0.2
+    # clocks further apart than the search holds: named, with the range
+    for ppm in (1800.0, -3000.0):
+        why = refused(_recording(ppm=ppm))
+        assert f"{ppm:+.0f} ppm" in why and "1667 ppm" in why, why
+    # a clipped recording: the input 14 dB too hot reads 11554 flat
+    # tops and 6 dB too hot reads 5; the recording as it was, none
+    hot = base + _noise(len(base), -50.0, 2)
+    tops = {g: len(rulers.clipped_runs(np.clip(g * hot, -1.0, 1.0), SR))
+            for g in (1.0, 2.0, 5.0)}
+    _note("flat tops at 1, 2, 5 times the input gain", list(tops.values()),
+            "0, 5, 11554")
+    assert tops[1.0] == 0 and 1 <= tops[2.0] < 50 and tops[5.0] > 5000
+    for g in (2.0, 5.0):
+        why = refused(np.clip(g * hot, -1.0, 1.0))
+        assert "clipped" in why and str(tops[g]) in why, why
+    assert np.isfinite(measure.analyse(hot, SR)["curve"]["db"][2:]).all()
+    # the test file itself has none as it is written, at 24 bits; a
+    # 16-bit copy has some, where the crests of its noise were held
+    as24, as16 = (np.round(x * 2 ** (b - 1)) / 2 ** (b - 1) for b in (24, 16))
+    assert len(rulers.clipped_runs(x, SR)) == 0
+    assert len(rulers.clipped_runs(as24, SR)) == 0
+    assert 8 <= len(rulers.clipped_runs(as16, SR)) <= 20
+    assert "clipped" in refused(as16)
 
 
 def _cli(*argv) -> tuple:
@@ -1059,6 +1461,39 @@ def test_measure_command_line():
         assert np.abs(np.array(db[2:]) - want[2:]).max() < 0.11, db
         assert all(round(v, 1) == v for v in db[2:])
         assert abs(phone.loss(_tone(500.0), SR, r["curve"]) - 12.25) < 0.5
+        # --seed reaches both ends: a file made with seed 1 is its own
+        # recording when read with seed 1, and not when read with 0
+        other = Path(d) / "probe-one.wav"
+        assert _cli("make", other, "--seed", "1")[0] == 0
+        assert other.read_bytes() != sig.read_bytes()
+        code, out, err = _cli("analyse", other, "--seed", "1")
+        assert code == 0 and err == "", err
+        for run in strict(out)["runs"]:
+            assert run["gain_db"] == 0.0 and not np.any(run["db"]), run
+        code, out, err = _cli("analyse", other)
+        assert code == 0 and err == "", err
+        assert all(np.abs(run["db"]).max() >= 0.5 for run in strict(out)["runs"])
+        # a take cut after the second click and filled up with digital
+        # silence: there is no room to stand over and no run to read,
+        # which is said in the JSON and not on stderr. A warning there
+        # would carry this tool's own path
+        cut = np.array(_recording())
+        cut[int(6.9 * SR):] = 0.0
+        files.write(Path(d) / "cut.wav", cut, SR, bits=24)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            code, out, err = _cli("analyse", Path(d) / "cut.wav")
+        assert code == 0 and err == "", err
+        r = strict(out)
+        assert all(run["gain_db"] is None and not any(run["db"])
+                for run in r["runs"])
+        assert sum(v is not None for v in r["curve"]["db"]) == 21
+        # a clipped take is refused in one line
+        files.write(Path(d) / "hot.wav", np.clip(5.0 * rec, -1.0, 1.0), SR,
+                bits=24, over="allow")
+        code, out, err = _cli("analyse", Path(d) / "hot.wav")
+        assert code == 1 and out == "" and "clipped" in err and d not in err
+        assert err.count("\n") == 1 and err.startswith("mic_phone_measure: hot.wav: ")
         # a file that is not there
         code, out, err = _cli("analyse", Path(d) / "gone.wav")
         assert code == 1 and out == "" and "gone.wav" in err and d not in err

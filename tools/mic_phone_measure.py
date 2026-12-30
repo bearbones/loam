@@ -23,11 +23,16 @@ The test file, at 48 kHz:
 
 What analyse does with a recording of it:
 
-1. Finds the sweep by one tenth of a second of it, then the two
+1. Refuses a clipped recording (flat tops, rulers.clipped_runs).
+   Finds the sweep by one tenth of a second of it, then the two
    clicks half a second to each side.
 2. The phone played by its clock and the recorder kept its own. The
    clicks are 6 s apart in the file; the recording is resampled
-   (files.warp) so that they are 6 s apart in it too.
+   (files.warp) so that they are 6 s apart in it too. The spacing
+   is read from the correlation of the two clicks, and a recording
+   whose clicks are missing, or buried in the room, or more than
+   10 ms off their spacing (1667 parts per million) is refused: a
+   clock offset read from noise would be applied all the same.
 3. Divides the sweep out of the recording, which leaves the impulse
    response of phone, room and microphone together.
 4. Reads that response twice. Through a gate from 0.5 ms before its
@@ -39,16 +44,22 @@ What analyse does with a recording of it:
    above 1.2 kHz the gate's, between them their mean.
 5. Does the same to the silent stretch, and drops every band that
    does not stand 10 dB over the room (None in the JSON, a band not
-   measured to phone.curve_db).
-6. Sets the mean of the seven bands from 1 to 4 kHz to 0, as the
-   tables are.
+   measured to phone.curve_db). Between 600 Hz and 1.2 kHz a band
+   must stand over the room in both readings, and only such bands
+   set the long window's level.
+6. Sets the mean of the seven bands from 1 to 4 kHz to 0, as each
+   phone's gains were before the tables were made of them (the
+   median `typical` is then at -0.03 dB there, the quartiles
+   `thin` and `full` at -1.00 and +1.21).
 
 `runs` is a second reading, from the three stretches of pink noise:
 the band levels of each against the file's own, as a third-octave
 analyser reads a speaker, room included and each run's level from
 1 to 4 kHz taken out as `gain_db`. A phone that plays every level
 alike gives three equal curves and three equal gains; one that
-turns its bass down as the level goes up shows it there.
+turns its bass down as the level goes up shows it there, and so
+would a recorder that clipped, which is why such a recording is
+refused.
 
 How close it comes on simulated recordings of a known curve (a slow
 clock, a delay, a noisy room, a reflection) is stated in analyse()'s
@@ -72,7 +83,7 @@ from scipy.signal import butter, sosfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loam.mic import __main__ as cli  # noqa: E402
-from loam.mic import files, phone  # noqa: E402
+from loam.mic import files, phone, rulers  # noqa: E402
 
 SR = 48000          # the rate of the test file
 CLICK_S = 0.001     # each click: a pulse this long
@@ -99,6 +110,7 @@ TOTAL_S = T_RUNS[-1] + RUN_S + GAP_S
 
 PIECE_S = (2.75, 2.85)  # the stretch of the sweep a recording is searched for
 CLICK_HP_HZ = 1000.0    # the clicks are sought above this
+CLICK_RHO = 0.5     # ... and must correlate this well: see _clicks
 REACH_S = 0.010     # how far from its expected place a click or a peak may lie
 SEG_S = (0.1, 0.3)  # the recording kept before and after the sweep
 ROOM_SKIP_S = 0.2   # the room is read from this far into the silence
@@ -229,9 +241,62 @@ def _look(ir: np.ndarray, at: int, sr: int, spec: tuple, fade_in: bool):
     return _bands(np.abs(rfft(seg, n)) ** 2, rfftfreq(n, 1.0 / sr))
 
 
+def _lag(a: np.ndarray, b: np.ndarray, sr: int) -> tuple:
+    """Two stretches of a recording, each 4 * REACH_S long and begun
+    2 * REACH_S before a click's expected place -> (how many samples
+    later the click lies in b than in a, how well the two correlate
+    there, where in a its click is).
+
+    Each stretch is high-passed at CLICK_HP_HZ and its first REACH_S
+    left out, for the filter to settle. The lag is where the two
+    correlate best within 2 * REACH_S either way, read between the
+    samples by a parabola. The correlation is that peak over the
+    most it could be, the root of the product of the two energies:
+    two stretches that are the same but for a shift read 1, two that
+    share nothing read near 0."""
+    reach = int(round(REACH_S * sr))
+    sos = butter(2, CLICK_HP_HZ, "high", fs=sr, output="sos")
+    one, two = sosfilt(sos, a)[reach:], sosfilt(sos, b)[reach:]
+    n = next_fast_len(2 * len(one), real=True)
+    cc = irfft(rfft(two, n) * np.conj(rfft(one, n)), n)
+    cc = np.concatenate([cc[-2 * reach:], cc[:2 * reach + 1]])
+    k = int(np.argmax(cc))          # lags -2 reach..2 reach
+    lag = float(k - 2 * reach)
+    if 0 < k < len(cc) - 1:         # the peak between the samples
+        y0, y1, y2 = cc[k - 1:k + 2]
+        lag += 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2)
+    most = float(np.sqrt(np.sum(one * one) * np.sum(two * two)))
+    rho = float(cc[k]) / most if most > 0.0 else 0.0
+    return lag, rho, reach + int(np.argmax(np.abs(one[:2 * reach])))
+
+
 def _clicks(rec: np.ndarray, sr: int, sweep: np.ndarray) -> tuple:
     """(sample of the first click, recorded spacing of the two over
-    the spacing in the file)."""
+    the spacing in the file).
+
+    The spacing is read by _lag and believed only when the two
+    clicks correlate to CLICK_RHO or better and lie no more than
+    REACH_S off their spacing, 1667 ppm of the 6 s. A sweep has 5 s
+    to stand over a room and a click 1 ms, so there are rooms in
+    which every band of the curve passes and the clicks are gone;
+    the lag read there is noise, and the recording would be
+    resampled by it all the same.
+
+    Measured on the clicks as the typical curve plays them, thirty
+    rooms of each kind. In white noise at -40 dBFS every lag is
+    right and the correlation is 0.87 or more; at -30 dBFS every
+    lag is still right, from 0.39. The wrong lags (13 of 30 or more
+    in white and in pink noise at -20 dBFS, in white noise at
+    -12 dBFS, and in noise tilted 9 dB per octave to the bass at
+    full scale) come with 0.27 or less, and noise against noise or
+    a click against noise reads 0.11 or less. 0.5 lies between the
+    clear room and every wrong lag; a room in which the lags are
+    right but not clear is refused with the rest. A reflection is
+    in both clicks and lowers nothing.
+
+    The lag is sought twice as far as it is accepted, so that clocks
+    too far apart are named as that (measured:
+    test_measure_refuses_what_it_cannot_read)."""
     short = ValueError("the recording does not hold the whole test signal")
     a, b = (int(round(v * sr)) for v in PIECE_S)
     if len(rec) < len(sweep):
@@ -243,22 +308,20 @@ def _clicks(rec: np.ndarray, sr: int, sweep: np.ndarray) -> tuple:
     at_a, at_b = start - gap, start + len(sweep) + gap
     if at_a - 2 * reach < 0 or at_b + 2 * reach > len(rec):
         raise short
-    sos = butter(2, CLICK_HP_HZ, "high", fs=sr, output="sos")
-    # each click in a stretch of 3 * reach that starts one reach
-    # before its expected place (and one more for the filter to settle)
-    one = sosfilt(sos, rec[at_a - 2 * reach:at_a + 2 * reach])[reach:]
-    two = sosfilt(sos, rec[at_b - 2 * reach:at_b + 2 * reach])[reach:]
-    n = next_fast_len(2 * len(one), real=True)
-    cc = irfft(rfft(two, n) * np.conj(rfft(one, n)), n)
-    cc = np.concatenate([cc[-reach:], cc[:reach + 1]])   # lags -reach..reach
-    k = int(np.argmax(cc))
-    lag = float(k - reach)
-    if 0 < k < len(cc) - 1:         # the peak between the samples
-        y0, y1, y2 = cc[k - 1:k + 2]
-        lag += 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2)
+    lag, rho, at = _lag(rec[at_a - 2 * reach:at_a + 2 * reach],
+            rec[at_b - 2 * reach:at_b + 2 * reach], sr)
+    if not rho >= CLICK_RHO:
+        raise ValueError(
+                "the two clicks of the test signal do not stand clear of "
+                "the room, so the clock offset cannot be read: record "
+                "closer, louder or in a quieter room")
     nominal = len(sweep) + 2 * gap
-    click = at_a - reach + int(np.argmax(np.abs(one[:2 * reach])))
-    return click, (nominal + lag) / nominal
+    if abs(lag) > reach:
+        raise ValueError(
+                f"the two clicks are {1e6 * lag / nominal:+.0f} ppm off "
+                "their spacing; a clock offset is read up to "
+                f"{1e6 * reach / nominal:.0f} ppm")
+    return at_a - 2 * reach + at, (nominal + lag) / nominal
 
 
 def _sweep_curve(rec, sr: int, sweep, start: int, room_db: float) -> tuple:
@@ -292,12 +355,15 @@ def _sweep_curve(rec, sr: int, sweep, start: int, room_db: float) -> tuple:
     join = (hz >= MERGE_HZ[0]) & (hz <= MERGE_HZ[1])
     gate = hz >= GATE_FROM_HZ
     long = (hz >= LONG_HZ[0]) & (hz <= LONG_HZ[1])
-    # the long window at the gate's level over the bands they share
-    # (its room is moved with it, so the margin is unchanged)
-    match = np.mean(read["gate"][join] - read["long"][join])
-    over_g = read["gate"] - read["gate_room"]
-    over_l = read["long"] - read["long_room"]
+    with np.errstate(invalid="ignore"):     # -inf less -inf: no reading
+        over_g = read["gate"] - read["gate_room"]
+        over_l = read["long"] - read["long_room"]
+    # the long window at the gate's level over the bands they share,
+    # those of them that stand over the room in both readings (its
+    # room is moved with it, so the margin is unchanged)
+    fit = join & (np.minimum(over_g, over_l) >= room_db)
     nan = np.full(len(hz), np.nan)
+    match = np.mean((read["gate"] - read["long"])[fit]) if fit.any() else nan
     db = np.where(gate, read["gate"], np.where(long, read["long"] + match, nan))
     db = np.where(join, 0.5 * (read["gate"] + read["long"] + match), db)
     over = np.where(gate, over_g, np.where(long, over_l, nan))
@@ -328,8 +394,9 @@ def _runs(rec, sr: int, click: int, seed: int, room_db: float) -> list:
     out = []
     for t, level in zip(T_RUNS, RUN_DB, strict=True):
         got = levels(rec, sr, t, zero)
-        db = np.where(got - room >= room_db, got - levels(ref, SR, t, 0),
-                np.nan)
+        with np.errstate(invalid="ignore"):     # silence over silence
+            db = np.where(got - room >= room_db,
+                    got - levels(ref, SR, t, 0), np.nan)
         gain = _mid(db)
         out.append(dict(level_db=level, gain_db=gain,
                 db=tuple(float(v) for v in db - gain)))
@@ -351,10 +418,27 @@ def analyse(rec, sr: int, seed: int = 0, drift: bool = True,
     apart, in parts per million. `runs` holds the reading of each
     stretch of pink noise, dict(level_db, gain_db, db), `db` in the
     same form, all 23 bands tried. `source` is the recording's
-    sha12. The recording is read at its own rate, 44.1 kHz or more.
+    sha12. The recording is read at its own rate, 44.1 kHz or more;
+    `seed` is the one the test signal was made with.
 
-    drift=False skips the resampling, and room_db=-inf keeps every
-    band: the two negative controls.
+    drift=False skips the resampling (the clicks are found all the
+    same), and room_db=-inf keeps every band: the two negative
+    controls.
+
+    Refused, with a ValueError that says which: a recording with
+    flat tops at its extremes (rulers.clipped_runs), because
+    clipping takes most from the plateau from 1 to 4 kHz that the
+    curve is referred to, and nothing in the reading would show it;
+    one whose two clicks do not correlate to CLICK_RHO, missing or
+    under the room's noise, or lie more than 1667 ppm off their
+    spacing (_clicks); one that does not hold the whole signal; and
+    one in which not every sweep band from 1 to 4 kHz stands room_db
+    over the room. Of a simulated recording with the input 6 dB and
+    14 dB too hot, 5 and 11554 flat tops are found, and none as it
+    was. The test file itself copied to 16 bits holds 14, where the
+    crests of its noise runs were held, and is refused: it is not a
+    recording (measured: test_measure_refuses_what_it_cannot_read,
+    test_measure_recovers_a_known_curve).
 
     What it measures is a third-octave band level, which at a bend
     of a curve is not the curve's value at the band's centre: of the
@@ -378,15 +462,25 @@ def analyse(rec, sr: int, seed: int = 0, drift: bool = True,
     gate follows the response's peak; at 800 ppm fast the bands
     from 8 kHz up fall 3.4 to 10.1 dB short, their part of the
     response having arrived before the gate opens, and resampled
-    they are within 0.05 dB. A reflection 5 ms after the direct
-    sound and 10 dB under it moves the bands under 600 Hz by up to
-    2.1 dB and those from 630 Hz up by no more than 0.14 dB. The
-    test signal as its own recording reads no offset, three runs
-    with no gain, and a curve flat within 0.31 dB: a response that
-    is still at full level at 100 Hz, where the sweep starts, is
-    cut off there, and a phone's is not (measured:
+    they are within 0.05 dB, as are those of a clock 1500 ppm slow
+    after 9 s of lead-in, where the resampling moves the first click
+    by 13.5 ms. Recorded at 44.1 kHz the curve is the same within
+    0.03 dB and the three gains within 0.01 dB. With noise from 560
+    to 710 Hz at -26 dBFS in the room, 630 Hz stands only 7.7 dB
+    over it through the long window and is dropped; kept, it reads
+    1.3 dB high and takes the bands under it 0.46 dB down, the long
+    window having been set to the gate's level by it. A reflection
+    5 ms after the direct sound and 10 dB under it moves the bands
+    under 600 Hz by up to 2.1 dB and those from 630 Hz up by no more
+    than 0.14 dB. The test signal as its own recording reads no
+    offset, three runs with no gain, and a curve flat within
+    0.31 dB: a response that is still at full level at 100 Hz, where
+    the sweep starts, is cut off there, and a phone's is not
+    (measured:
     test_measure_recovers_a_known_curve,
     test_measure_needs_the_clock_corrected,
+    test_measure_drops_a_band_by_its_weaker_reading,
+    test_measure_at_another_rate_seed_and_lead,
     test_measure_gate_shuts_out_a_reflection,
     test_measure_of_its_own_signal_is_flat)."""
     rec = files._sound(rec)
@@ -398,6 +492,11 @@ def analyse(rec, sr: int, seed: int = 0, drift: bool = True,
         raise ValueError(f"a recording at {sr} Hz cannot hold the sweep; "
                 "record at 44.1 kHz or more")
     source = files.sha12(rec)
+    tops = len(rulers.clipped_runs(rec, sr))
+    if tops:
+        raise ValueError(
+                f"the recording is clipped ({tops} flat tops at its "
+                "extremes): record it again with the input turned down")
     sweep = _sweep(sr)
     click, speed = _clicks(rec, sr, sweep)
     if drift and speed != 1.0:
