@@ -1093,11 +1093,11 @@ error (measured: `test_cli_builds_and_joins_and_names_no_directory`).
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `build(manifest, out_dir, seed=0, *, pool=(), codec=None)` | `dict(page, mode, ruler, target, order, gains, items, corr, files)` | `manifest` is a dict or a JSON file. `pool` is a directory of WAV files or a sequence of `(x, sr)` pairs. `gains` maps each source's `sha12` to its gain in dB; `order` is the ids as the page first plays them; `files` are names relative to `out_dir`. Nothing returned is a path. |
-| `join(export, key, readings=None)` | list of dicts | One row per ranked sound (`rank`), per trial (`abx`, `yesno`); every sound named by `sha12`. `readings` is `{sha12: {...}}` or a list of dicts that each hold `sha12` (the output of `python3 -m loam.mic info --json`), set beside each row of `rank` and `yesno`. Raises when the verdicts are from another page than the key's. |
+| `join(export, key, readings=None)` | list of dicts | One row per ranked sound (`rank`), per trial (`abx`, `yesno`); every sound named by `sha12`. `readings` is `{sha12: {...}}` or a list of dicts that each hold `sha12` (the output of `python3 -m loam.mic info --json`), set beside each row of `rank` and `yesno`. Raises `ValueError` when the verdicts are from another page than the key's, when an answer is not one the page can give, when the key is not as `build` wrote it, and when `readings` has another shape. |
 | `stats(verdicts)` | dict | The statistics of `join`'s rows (see below). |
 | `exported(data, answers, phone=False)` | dict | The verdict file the page writes for the given answers. It defines the format; simulated listeners in the tests are this function fed by a rule. |
 | `page_data(html)` | dict | The data a page carries. |
-| `corr(a, sr_a, b, sr_b)` | 0 to 1 | Largest normalised cross-correlation of two sounds (see The private bound). |
+| `corr(a, sr_a, b, sr_b)` | 0 to 1 | How much of one sound is the other: a normalised cross-correlation in the band of a voice that follows a small change of speed (see The private bound). |
 | `binom_tail(n, k)` | probability | P(X ≥ k) for n fair guesses, as a ratio of two integers. |
 
 ### The manifest
@@ -1154,10 +1154,19 @@ no backend.
 | `reject_pick` | a sound already rejected, put back in as a check |
 | `foil` | a sound that is not what the question asks about (another speaker through the same chain); `yesno` counts a yes to one as a false alarm |
 
-`seed` in the manifest and the `seed` argument together seed one generator
-(`np.random.default_rng([manifest seed, seed])`) that deals the ids, the
-hidden copy and every trial. The same manifest under another `seed`
-argument is another sitting of the same test.
+One generator deals the ids, the hidden copy and every trial. It is seeded
+by a digest of the whole manifest as checked, with its defaults filled in
+(the sounds, the roles, the texts, the match, the manifest's own `seed`),
+and by the `seed` argument. Two manifests therefore do not share a deal for
+having the same number of items, and the same manifest under another `seed`
+argument is another sitting of the same test. The same manifest and `seed`
+deal the same sitting again: whoever has read its key is no longer blind to
+it, and takes the next sitting under another seed. Over 400 sittings of one
+`abx` manifest X was on side A between 0.47 and 0.55 of the time at each of
+the 16 trials and on the same side as the trial before 0.499 of the time;
+forty manifests under the default seeds had forty different answer sheets,
+and under a generator seeded without the manifest, one (measured:
+`test_the_deal_follows_the_manifest_and_is_fair`).
 
 ### What `build` does to the sounds
 
@@ -1202,42 +1211,71 @@ a build that an encoder stops part-way removes what it wrote (measured:
 - **A copy of a private recording** (see below).
 - **`reference` in an identity question.**
 - **Text that would carry a source to the page.** The question and the
-  answers are refused when they hold a backslash, something shaped like a
-  rooted path (`/...`, `~/...`, `./...`, `C:/...`), the extension of a
-  sound file, the `sha12` of a sound of the manifest, or the name of a WAV
-  file in the pool directory (with its extension, or without it when three
-  characters or more remain) as a word of its own in any letter case. An
-  item holds `src` and `role` only, and `src` must be twelve hex digits,
-  so a label or a file name has no field to travel in. No refusal repeats
-  the text it refuses (measured:
+  answers are refused when they hold a backslash; a slash that begins a
+  path, which is any slash followed by something other than a space and
+  not preceded by a letter or a digit (`/...`, `./...`, `C:/...`,
+  `[/...`, `file:///...`, `//host/...`), or a `~` with a slash after it
+  in the same word; the extension of a sound file; the `sha12` of an item
+  or of a private recording of the manifest; or the name of a WAV file in
+  the pool directory (with its extension, or without it when three
+  characters or more remain) as a word of its own in any letter case.
+  Text and names are compared in Unicode form NFKC, so a name the file
+  system stores decomposed is found when it is typed composed, and a
+  full-width slash is a slash. An item holds `src` and `role` only, and
+  `src` must be twelve hex digits, so a label or a file name has no field
+  to travel in. No refusal repeats the text it refuses (measured:
   `test_text_that_names_a_source_is_refused`).
 
 ### The private bound
 
-`corr` slides the shorter of two sounds along the longer and returns the
-largest absolute normalised cross-correlation: at each place, the inner
-product over the norm of the shorter times the norm of the stretch of the
-longer under it. It is read at the lower of the two rates, over every pair
-of channels, with at least half of the shorter sound overlapping. An item
-that reads above `corr_max` against a recording listed in `private` is
-refused, and the largest reading met is written to the key.
+`corr` says how much of one sound is the other, from 0 to 1. Both sounds
+are taken to the lower of their two rates and through one band, 300 Hz to
+3.4 kHz (second order, zero phase), so that rumble, hum or hiss that only
+one of them carries does not count. The shorter is then slid along the
+longer, with at least half of it overlapping, and read two ways; the larger
+reading is returned, the largest over every pair of channels.
+
+- **One lag for the whole sound**: the largest absolute inner product over
+  the norm of the shorter times the norm of the stretch of the longer under
+  it.
+- **A lag for every block**: the shorter sound is cut into blocks of 50 ms
+  and each takes a lag of its own, which may differ from the lag of the
+  block before by one sample and 0.5 % of a block. The reading is the
+  largest sum of the blocks' inner products over all such runs of lags
+  (found exactly, block by block), over the same norms. The lags tried lie
+  within 30 ms, and the drift over half the sound, of where the two
+  envelopes (RMS in 10 ms steps) fit best. This follows a copy played a
+  little fast or slow, as a copy made on another device's clock is.
+
+An item that reads above `corr_max` against a recording listed in `private`
+is refused, and the largest reading met is written to the key.
 
 | Compared with a 1.6 s speech-like sound | `corr` |
 | --- | --- |
 | a copy at -9 dB in 16 bits; its middle third; a copy at 16 kHz; a copy with silence added; a copy with its polarity turned | 1.0000 |
-| a copy through a 300 Hz to 3.4 kHz band | 0.95 |
+| a copy through a 300 Hz to 3.4 kHz band | 0.995 |
+| the sound with a 30 Hz rumble 5 dB over it, against its own 75 Hz high-pass | 1.0000 |
+| the same take played 0.2 % fast | 0.99 (0.36 with one lag for the whole sound) |
+| the same take played 0.5 % fast or slow; a 6 s take played 0.5 % fast | 0.95 |
+| the same take played 1 % fast | 0.77 |
 | the same take played 6 % fast | 0.18 |
 | twelve other takes of the same synthetic voice | 0.31 at most |
-| white noise | 0.02 |
+| white noise | 0.06 |
 
 (measured: `test_corr_tells_a_copy_from_another_take`,
 `test_a_private_recording_is_refused_as_an_item`). Register: a second or
 more of sound with a moving pitch. A click correlates with any click and a
-steady tone with any tone near it; twelve takes of 0.4 s read up to 0.78
-against another take of the same synthetic voice, above the bound. The
-bound catches an untreated original listed by mistake. It does not judge a
-treated sound: a recording that has been stretched, shifted in pitch or
-resynthesised is not a copy by this measure, and may still be recognised.
+steady tone with any tone near it; twelve takes of 0.4 s read up to 0.81
+against another take of the same synthetic voice, above the bound. Two
+takes that open on the same syllable at the same pitch read high too: of
+sixty takes of the synthetic voice, whose takes all have the same
+resonances, one read 0.66 against the first and the next 0.55. A refusal
+of a sound that is not a copy is lifted with `corr_max` in the manifest.
+A stretch more than 60 dB under the loudest is not judged. The bound
+catches an untreated original listed by mistake. It does not judge a
+treated sound: a recording that has been stretched by several per cent,
+shifted in pitch or resynthesised is not a copy by this measure, and may
+still be recognised.
 
 ### The page
 
@@ -1247,12 +1285,20 @@ nothing, so it runs from a `file://` address as well as from a server
 (measured: `test_build_is_deterministic_and_carries_no_name`, which checks
 that the page holds no address, no source hash and no role). Its text is
 the manifest's question and the names of its controls: Phone speaker, the
-play buttons (letters in `rank`; A, B, X; Play), Up, Down, "X is A",
-"X is B", the two answers, Previous, Next, Save verdicts, and a count of
-trials. A sound starts only when its button is pressed and stops when the
-button is pressed again. Save verdicts downloads `verdicts-<page id>.json`; the same JSON is
-always shown in a text box below the button, to copy where a download is
-not possible.
+play buttons (letters in `rank`; A, B, X; Play), Up, Down, Keep order,
+"X is A", "X is B", the two answers, Previous, Next, Save verdicts, and a
+count of trials. A sound starts only when its button is pressed and stops
+when the button is pressed again; one sound plays at a time, also when a
+button is pressed again before its sound has decoded. An answer or a move
+leaves the focus on the button that gave it. In `rank`, the order on the
+screen becomes the answer when a sound is moved or Keep order is pressed.
+Save verdicts downloads `verdicts-<page id>.json`; the same JSON is always
+shown in a text box below the button, to copy where a download is not
+possible. With an answer given and not yet saved, the page asks the
+browser to confirm before it is left or reloaded (measured:
+`test_the_page_on_a_stand_in_document`, which presses the controls of the
+page's script under node against a stand-in document and audio context,
+and skips without node).
 
 The order of every trial is dealt by `build` and travels in the page; the
 script only records answers. Its verdict object is the one `exported`
@@ -1264,11 +1310,11 @@ under node and skips without it).
     {"format": "audition-verdicts/1", "page": "80c8b8da5bf4", "mode": "abx",
      "answers": [{"t": 0, "v": "s03", "phone": false}, ...]}
 
-`v` is the list of ids from first to last (`rank`; `null` until something
-is moved), the id of the side taken (`abx`), `"yes"` or `"no"` (`yesno`),
-and `null` for a trial not answered. `phone` is the state of the Phone
-speaker switch when the answer was given. The file holds ids only: no
-hash, no name, no time and nothing about the browser.
+`v` is the list of ids from first to last (`rank`; `null` until a sound is
+moved or the order is kept), the id of the side taken (`abx`), `"yes"` or
+`"no"` (`yesno`), and `null` for a trial not answered. `phone` is the state
+of the Phone speaker switch when the answer was given. The file holds ids
+only: no hash, no name, no time and nothing about the browser.
 
 The Phone speaker switch routes playback through two Web Audio biquad
 filters in series and a gain: a second-order high-pass at 887 Hz with Q
@@ -1293,7 +1339,9 @@ ceiling.
 
 `page` is twelve hex digits of a SHA-256 over the rest of the key as it
 stood before the media were written; the page and every verdict file carry
-it, and `join` refuses verdicts whose page id is not the key's. The key
+it. `join` refuses verdicts whose page id is not the key's, and a key
+whose page id does not follow from the rest of it, which is any key that
+was cut short or changed. The key
 holds hashes and readings of the sources, no name and no path. `join`
 gives back, for every id, the hash of the sound that is in that id's media
 file (measured: `test_build_export_join_gives_back_the_hashes`).
@@ -1311,14 +1359,17 @@ Controls:
 | Capability | Known answer | Negative control | Identity |
 | --- | --- | --- | --- |
 | Binomial tail | Equals integer arithmetic for every `k` and `n` up to 24, and scipy's survival function to 1e-12 | The point probability of 12 of 16 is not the tail | `binom_tail(n, 0)` is 1 (`test_binomial_tail_is_exact`) |
-| Duplicate distance | `duplicate_p` equals the count over all orders of 3, 5 and 6 sounds; a simulated listener ranking by a hidden score plus Gaussian noise puts the copies as far apart as the closed form (a sum of bivariate normal areas) says: 1.23 against 1.228 at a noise of 0.7 of a score step, 1.95 against 1.915 at 2.0, over 3000 sittings each | A listener who orders at random puts the copies 2.68 places apart on average (closed form `(n + 1) / 3` = 2.667 for seven) and side by side in 0.289 of sittings (2/7) | With no noise the copies are side by side in every sitting (`test_duplicate_p_counts_the_orders`, `test_a_ranking_listener_puts_the_copies_together`, `test_a_guessing_ranker_puts_the_copies_apart`) |
-| ABX | A listener right 19 times in 20 passes at 0.05 in more than 99 % of 500 sittings; always right reads 2^-16 | Of 4000 guessing sittings 0.046 pass at 0.05 (closed form 0.0384; the bracket is 3.5 standard errors) | (`test_a_guessing_listener_does_not_pass_abx`) |
+| Duplicate distance | `duplicate_p` equals the count over all orders of 3, 5 and 6 sounds; a simulated listener ranking by a hidden score plus Gaussian noise puts the copies as far apart as the closed form (a sum of bivariate normal areas) says: 1.24 against 1.228 at a noise of 0.7 of a score step, 1.95 against 1.915 at 2.0, over 3000 sittings each | A listener who orders at random puts the copies 2.65 places apart on average (closed form `(n + 1) / 3` = 2.667 for seven) and side by side in 0.290 of sittings (2/7) | With no noise the copies are side by side in every sitting (`test_duplicate_p_counts_the_orders`, `test_a_ranking_listener_puts_the_copies_together`, `test_a_guessing_ranker_puts_the_copies_apart`) |
+| ABX | A listener right 19 times in 20 passes at 0.05 in more than 99 % of 500 sittings; always right reads 2^-16; twelve right with four trials left alone reads 2^-12 | Of 4000 guessing sittings 0.046 pass at 0.05 (closed form 0.0384; the bracket is 3.5 standard errors) | (`test_a_guessing_listener_does_not_pass_abx`) |
+| The deal | Over 400 sittings X is on either side half the time at every trial (0.47 to 0.55) and on the side of the trial before 0.499 of the time; each of five candidates is the one copied 65 to 91 times | A generator seeded without the manifest deals forty manifests one answer sheet | The same manifest and seed deal the same sitting (`test_the_deal_follows_the_manifest_and_is_fair`) |
 | Yes/no | Rates equal counts made by hand for a listener answering at random, unanswered trials left out | A listener who says yes to everything has a hit rate of 1 and a false-alarm rate of 1 | Yes to every signal and no to every foil reads 1 and 0 (`test_yes_no_rates_are_counts`) |
 | Loudness match | The media read within 0.001 LU of each other on the ruler named (bracket 0.02) | The sounds as they came differ by 7.8 to 8.3 LU on the same check; a target 0.7 LU above what the peak ceiling allows is refused | The item that needs no gain is written byte for byte as `files.write` writes its source (`test_loudness_is_matched_by_the_ruler_named`, `test_items_that_cannot_be_matched_are_refused`) |
-| Private bound | Copies read 0.95 to 1.0000 and are refused as items | Other takes, a take played fast and noise read 0.31 at most and pass | A sound against itself reads 1; an item in the role `reference` passes in an artefact question (`test_corr_tells_a_copy_from_another_take`, `test_a_private_recording_is_refused_as_an_item`) |
+| Private bound | Copies read 0.95 to 1.0000, through a band, a rumble only one carries and a speed change of 0.5 %, and are refused as items | Twelve other takes, a take played 6 % fast and noise read 0.31 at most and pass; with one lag for the whole sound a copy played 0.2 % fast reads 0.36 | A sound against itself reads 1; an item in the role `reference` passes in an artefact question (`test_corr_tells_a_copy_from_another_take`, `test_a_private_recording_is_refused_as_an_item`) |
 | Page and key | Every media file holds its source at the gain the key states, to the 16-bit step | Another seed gives another page and another key; verdicts from another page are refused by `join` | The same manifest and seed give the same bytes; build, export and join return the hashes that went in (`test_build_is_deterministic_and_carries_no_name`, `test_build_export_join_gives_back_the_hashes`) |
 | The page's script | Its verdict object equals `exported` for six sittings in each mode | A script with one expression changed does not | A page nobody touched exports every answer as `null` (`test_the_pages_script_writes_what_exported_writes`) |
+| The page's controls | A sound asked for three times before it has decoded plays once; an answer and a move keep the focus; Keep order records the order shown; leaving is held up while an answer is unsaved | The script without its guard starts two sounds; without the refocus a move drops the focus; without the unsaved mark leaving is not held up | A page whose sounds were only played exports `null`, and after Save verdicts it may be left (`test_the_page_on_a_stand_in_document`) |
 | Phone speaker switch | Q of -6.745 dB and -1.012 dB handed to the two filters, gain 10^(1.9/20), high-pass into low-pass into the output | A script that hands Q over as a plain number gives 0.46, not -6.745 | Off is gain 1 on the direct path and 0 on the filtered one, before and after a round trip (`test_the_phone_switch_is_two_biquads_and_a_gain`) |
+| The match through the switch | A model of the switch in Python has the response read from Chrome 158's two filters at six frequencies, within 0.001 dB; through it a take, the same take low-passed at 3.4 kHz and a higher voice read 0.79 LU apart | The same three without the switch read 0.001 LU apart | Five takes of one voice stay within 0.21 LU through it (`test_the_phone_switch_moves_the_match`) |
 
 What the statistics do not show:
 
@@ -1342,33 +1393,56 @@ What the statistics do not show:
   moves in steps of 0.25. No measure that separates sensitivity from a
   habit of saying yes is computed; compare `hit_rate` with
   `false_alarm_rate`.
-- **Loudness matching is by one ruler.** Two sounds matched on a
-  K-weighted reading can still differ in loudness to the ear, most of all
-  through the Phone speaker switch, which takes down everything below
-  its 887 Hz corner after the match was made.
+- **Loudness matching is by one ruler, without the switch.** Two sounds
+  matched on a K-weighted reading can still differ in loudness to the ear.
+  The gains are set on the sounds as they are; the Phone speaker switch
+  then takes down everything below its 887 Hz corner, by a different
+  amount for each sound. On a model of the switch, sounds matched within
+  0.001 LU read 0.79 LU apart through it when they differ in spectrum (a
+  take, the same take low-passed at 3.4 kHz, a higher voice), more than
+  the 0.5 LU tolerance, and 0.21 LU apart when they are five takes of one
+  voice; each read 6.1 to 6.9 LU lower than without it, so the switch's
+  +1.9 dB does not hold the level (measured:
+  `test_the_phone_switch_moves_the_match`). A row of `join` with `phone`
+  true was heard through the switch: the gain and the readings beside it
+  describe the sound before the switch.
 
 ### Limits of the tool
 
-- The tests run the page's logic under node and never open a browser.
-  Decoding of the embedded sounds, the filter nodes, the download and
-  touch behaviour are checked by hand only: in headless Chrome 158 from a
-  `file://` address the three modes ran, every embedded WAV decoded, and
-  with the switch off the rendered output equalled the decoded sound;
-  headless Firefox 157 drew the page (unpinned). No phone browser has run
-  the page.
+- The tests run the page's script under node, its second half against a
+  stand-in document and audio context, and never open a browser. Decoding
+  of the embedded sounds, the filter nodes, the download and touch
+  behaviour are checked by hand only: in headless Chrome 158 from a
+  `file://` address the three modes ran, every embedded WAV decoded, with
+  the switch off the rendered output equalled the decoded sound, a button
+  tapped three times with its decode held back 250 ms started one sound,
+  the focus stayed on a button pressed from the keyboard, and a reload
+  with unsaved answers raised the browser's leave prompt; headless Firefox
+  157 drew the page (unpinned). No phone browser has run the page.
 - The page is blind to a listener using it, not to someone who inspects
   it: the two copies of one sound are the same bytes, and in `abx` X is
-  one of two ids.
-- The page keeps nothing between loads. A reload loses the answers given.
+  one of two ids. It is blind once per manifest and seed: the same two
+  deal the same sitting.
+- The page keeps nothing between loads. A reload loses the answers given;
+  the leave prompt is the browser's to show, and it is not shown for a tab
+  the browser discards in the background. The page asks the browser not
+  to reload on a pull down (`overscroll-behavior`); no phone browser has
+  run it (unpinned).
 - With the Phone speaker switch on, the output is not peak-checked: the
   filters and the +1.9 dB can exceed full scale on a sound that was
   matched close to the ceiling.
 - The page holds its media as base64, four thirds of their size (closed
   form), and decodes a sound on its first play.
 - The text check knows paths, extensions, hashes and the names of pool
-  files. A name typed into a question in any other form is not detected.
-  A pool file named with an ordinary word (`take.wav`) causes a question
-  that uses that word to be refused.
+  files. A name typed into a question in any other form is not detected,
+  and neither is a path written straight after a letter or a digit
+  (`takes/raw/one` reads as `yes/no` does). A pool file named with an
+  ordinary word (`take.wav`) causes a question that uses that word to be
+  refused, and so does a slash after a sign (`+/-`).
+- The command line answers input of the wrong shape (a manifest, a key, a
+  verdict file or readings) with one line and exit status 1. A defect in
+  the tool itself would still print a Python traceback, which names the
+  tool's own directory.
 
 ## Theory
 
