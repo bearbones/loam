@@ -1,3 +1,34 @@
+## 2026-12-30 — tools/audition.py: a blind listening page from a manifest
+
+A ruler measures a sound; how it sounds is a listener's verdict, and until now
+there was no way to collect one without the listener knowing which take was
+which.
+
+- **`build(manifest, out_dir)`** writes one self-contained page, a media
+  folder and a key file that stays with the builder. Manifest `audition/1`:
+  modes `rank`, `abx` (16 trials) and `yesno`; roles candidate, anchor,
+  reference, reject_pick and foil; one hidden duplicate added by the tool.
+- **Blindness is built, not promised**: a sound is named by `sha12` and looked
+  up in a pool, so manifests, pages and verdict files hold no file name; media
+  carry neutral ids; the deal depends on the manifest as well as the seed.
+- **Refusals at build time**: items that cannot be matched in loudness inside
+  the peak ceiling (0.5 LU by the ruler the manifest names), a reference in an
+  identity question, text that would carry a path into the page, and any item
+  whose normalised cross-correlation with a named private recording exceeds a
+  bound (0.6), so an untreated original cannot be put in front of a listener
+  by mistake. The bound holds for a copy played up to 0.5 % off speed.
+- **`join` / `stats`**: verdicts back to hashes, duplicate consistency, the
+  exact binomial tail for ABX (12 of 16 is p = 0.038), hit and false-alarm
+  rates for yes/no. A pass is evidence about one listener on one device.
+- **Evidence**: 24 tests, with simulated listeners (a ranker by hidden score,
+  a guesser) driven through the page's own export format, and the page's
+  script run under node where node is installed. Two adversarial reviews
+  raised 11 findings; 10 are fixed, one rejected (the phone-speaker switch
+  changes level, which it is meant to show).
+- **Not verified**: no phone browser has run the page; it was driven in
+  headless desktop Chrome only. The phone-speaker switch still uses filter
+  constants fitted to analogue prototypes.
+
 ## 2026-12-30 — loam.mic: rulers for short lines, a session gain, the decoded peak
 
 Integrated loudness is undefined under 400 ms and moves with the padding of a
