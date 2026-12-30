@@ -54,7 +54,15 @@ rate a recording or a game asset is likely to arrive at.
 The readings are written to <outdir>/e100/readings.json. Without the
 ffmpeg binary parts 2 and 3 print loam's columns only and say so.
 
+A third meter joins part 2 when the pyebur128 package can be
+imported: libebur128 itself through its Python binding, integrated
+loudness and true peak (four times oversampled under 96 kHz). It is
+no part of loam and is never imported under loam/; without it the
+column is left out and nothing else changes.
+
     python3 experiments/e100_loudness_oracle.py [outdir]
+    uv run --no-project --with numpy --with scipy --with pyebur128 \
+        python experiments/e100_loudness_oracle.py [outdir]
 """
 
 import json
@@ -101,6 +109,26 @@ try:
 except MissingBackend as e:
     FFMPEG = None
     print(f"NOTE: {e}\n      ffmpeg columns are left empty.")
+
+
+try:
+    import pyebur128
+except ImportError:
+    pyebur128 = None
+    print("NOTE: pyebur128 is not installed; its column is left out.")
+
+
+def lib128(x, sr):
+    """(integrated LUFS, true peak dBTP) by libebur128, one channel,
+    or (nan, nan) without the pyebur128 package."""
+    if pyebur128 is None:
+        return float("nan"), float("nan")
+    mode = pyebur128.MeasurementMode
+    st = pyebur128.R128State(1, sr, mode.MODE_I | mode.MODE_TRUE_PEAK)
+    st.add_frames(np.ascontiguousarray(x, dtype=np.float64), len(x))
+    with np.errstate(divide="ignore"):
+        peak = 20.0 * np.log10(pyebur128.get_true_peak(st, 0))
+    return float(pyebur128.get_loudness_global(st)), float(peak)
 
 
 def ebur128(x, sr, tmp):
@@ -248,6 +276,8 @@ print("   under 0.45 of both rates; noise loses its top band on the way")
 head = (f"   {'material':<11}{'rate':>6} | {'loam':>8} {'ffmpeg':>8} "
         f"{'diff':>6} | {'via 48k':>8} {'loam-':>6} {'ffmpeg-':>7} | "
         f"{'loam TP':>7} {'ffmpeg':>6} {'diff':>6}")
+if pyebur128 is not None:
+    head += f" | {'lib128':>8} {'diff':>6} {'TP':>7} {'diff':>6}"
 print(head)
 rows = []
 with tempfile.TemporaryDirectory(dir=ex) as tmp:
@@ -259,12 +289,18 @@ with tempfile.TemporaryDirectory(dir=ex) as tmp:
             ff_i, ff_p = ebur128(x, sr, tmp)
             via = loud.integrated(files.resample(x, sr, 48000), 48000,
                     "single")
+            lb_i, lb_p = lib128(x, sr)
             rows.append(dict(material=name, sr=sr, loam=got, ffmpeg=ff_i,
-                    via48k=via, loam_tp=peak, ffmpeg_tp=ff_p))
-            print(f"   {name:<11}{sr:>6} | {got:>8.3f} {ff_i:>8.3f} "
+                    via48k=via, loam_tp=peak, ffmpeg_tp=ff_p, lib128=lb_i,
+                    lib128_tp=lb_p))
+            line = (f"   {name:<11}{sr:>6} | {got:>8.3f} {ff_i:>8.3f} "
                     f"{got - ff_i:>+6.3f} | {via:>8.3f} {got - via:>+6.3f} "
                     f"{ff_i - via:>+7.3f} | {peak:>7.2f} {ff_p:>6.1f} "
                     f"{peak - ff_p:>+6.2f}")
+            if pyebur128 is not None:
+                line += (f" | {lb_i:>8.3f} {got - lb_i:>+6.3f} "
+                        f"{lb_p:>7.2f} {peak - lb_p:>+6.2f}")
+            print(line)
 
     # ----------------------------------------- 2b. noise at low rates
     print("\n== 2b. white noise at low rates (LUFS, one channel) ==")
@@ -379,6 +415,27 @@ if FFMPEG is not None:
     worst = max(abs(d["loam"] - d["ffmpeg"]) for d in over)
     check("within 0.1 LU of ffmpeg at every duration from 0.5 s",
             worst < 0.1, f"largest difference {worst:.3f} LU")
+if pyebur128 is not None:
+    hi = [r for r in rows if r["sr"] in (44100, 48000)]
+    worst = max(hi, key=lambda r: abs(r["loam"] - r["lib128"]))
+    check("within 0.01 LU of libebur128 at 44.1 and 48 kHz",
+            abs(worst["loam"] - worst["lib128"]) < 0.01,
+            f"worst {worst['loam'] - worst['lib128']:+.4f} LU "
+            f"({worst['material']} at {worst['sr']})")
+    top = [r for r in rows if r["sr"] >= loud.K_MIN_SR]
+    worst = max(top, key=lambda r: abs(r["loam"] - r["lib128"]))
+    check("within 0.1 LU of libebur128 from 22.05 kHz up",
+            abs(worst["loam"] - worst["lib128"]) < 0.1,
+            f"worst {worst['loam'] - worst['lib128']:+.3f} LU "
+            f"({worst['material']} at {worst['sr']})")
+    worst = max(rows, key=lambda r: abs(r["loam_tp"] - r["lib128_tp"]))
+    print(f"   true peak against libebur128: worst "
+            f"{worst['loam_tp'] - worst['lib128_tp']:+.3f} dB "
+            f"({worst['material']} at {worst['sr']})")
+    if FFMPEG is not None:
+        pair = max(abs(r["ffmpeg"] - r["lib128"]) for r in rows)
+        print(f"   ffmpeg against libebur128, integrated: within "
+                f"{pair:.3f} LU over {len(rows)} clips")
 noise = [r for r in rows if not fits(r) and loud.K_MIN_SR <= r["sr"] < 48000]
 drop = [r["loam"] - r["via48k"] for r in noise]
 check("the resampler's lost band shows on full-band noise: the 48 kHz "
