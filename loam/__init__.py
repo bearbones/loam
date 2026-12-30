@@ -126,7 +126,33 @@ def ad_env(n: int, a_s: float, decay: float) -> np.ndarray:
 
 
 def write_wav(path: str, data: np.ndarray) -> None:
+    """Write a stereo buffer as 16-bit PCM at SR.
+
+    data is a real (n, 2) array, full scale +-1, n >= 1. Anything
+    else raises ValueError before the file is opened: the header
+    always says two channels, so a mono array used to land as an
+    interleaved file of half the length (twice as fast, an octave
+    up), and a NaN or inf casts to an arbitrary integer. Use
+    stereo(mono, pan) to place a mono voice first.
+
+    Samples past +-1 are not checked: they wrap in the int16 cast,
+    as they always have. Scale, limit or clip before writing.
+    """
     import wave
+    shape = getattr(data, "shape", None)
+    if not isinstance(data, np.ndarray) or data.ndim != 2 \
+            or shape[1] != 2 or shape[0] == 0 \
+            or data.dtype.kind not in "fiu":
+        kind = getattr(getattr(data, "dtype", None), "name", "")
+        raise ValueError(
+                "write_wav takes a real (n, 2) stereo array with "
+                f"n >= 1, got {type(data).__name__} {kind} "
+                f"shape {shape}")
+    if not np.isfinite(data).all():
+        bad = int(np.count_nonzero(~np.isfinite(data)))
+        raise ValueError(
+                f"write_wav: {bad} non-finite samples (NaN or inf) "
+                f"of {data.size}")
     pcm = (data * 32767).astype(np.int16)
     with wave.open(path, "wb") as w:
         w.setnchannels(2)
