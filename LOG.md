@@ -1,3 +1,37 @@
+## 2026-12-30 — loam.mic.phone: what a phone's own speaker does to a sound
+
+The small-speaker profiles in `loud.PROFILES` model a wall with a corner near
+400 to 500 Hz. Published measurements of phones say the response is a tilt.
+
+- **`phone.CURVES`** (the same object as `loud.PHONE_CURVES`): four tables of
+  23 third-octave gains, the median, quartiles and a quieter two-phone mean of
+  fifteen measured phones. Median: -3 dB at 1 kHz, -11 at 500 Hz, -24 at
+  200 Hz, -38 at 100 Hz.
+- **`curve_db`, `fir`, `speaker`**: the curve at any frequency, as a
+  minimum-phase filter (within 0.18 dB of the tables at 44.1 and 48 kHz) and
+  applied to a sound. **`BIQUADS`** is a two-filter shortcut fitted as digital
+  filters (worst band 2.3 dB); the analogue fit of the same shape is 5 to
+  7.5 dB out at 16 kHz once it is run digitally.
+- **`loss`, `relative_loss`**: how much fainter a sound is on the phone, in LU,
+  on a scale where 1 to 4 kHz noise loses 0. Tones at 1 kHz, 500, 200 and
+  100 Hz lose about 4, 12, 25 and 39 LU; noise with the spectrum of speech
+  loses 8, which is why a gate belongs on the loss relative to a reference
+  line and not on the loss itself.
+- **`virtual_bass`**: harmonics of the band the speaker cannot play, put where
+  it can. On an 80 Hz impact body the loss falls from 40.0 to 18.5 LU for
+  2.0 LU added full range; plain gain, the negative control, recovers what it
+  adds. Its defaults have not been set by listening.
+- **`tools/mic_phone_measure.py`**: writes a test signal and turns a recording
+  of it into a curve in the same form, correcting clock offset from two
+  clicks. It refuses a recording whose clicks it cannot find, whose clock is
+  more than 1667 ppm off, or that is clipped. Run on simulated recordings
+  only: no phone has been measured with it.
+- **Evidence**: 223 tests; two adversarial reviews raised 14 findings, all
+  fixed (virtual bass cancelled a sound's own fundamental near 300 Hz; the
+  measuring tool returned a curve up to 35 dB wrong when a click was missing).
+- **Not modelled**: driver distortion, the phone's own processing at a given
+  volume, directivity, a covered port.
+
 ## 2026-12-30 — tools/audition.py: a blind listening page from a manifest
 
 A ruler measures a sound; how it sounds is a listener's verdict, and until now

@@ -457,7 +457,9 @@ mean of two: -0.03 dB on `typical`, 0.00 on `moderate`, -1.00 on `thin` and
 
 The gains are statistics of published third-octave measurements of phones
 playing pink noise through their own loudspeakers, each at its highest
-volume setting, the microphone 15 cm away. On five of the fifteen phones the
+volume setting, the microphone 15 cm away: the spectra Notebookcheck prints
+in its phone reviews, fifteen phones reviewed from 2021 to 2026 (see
+Acknowledgements). No table is any one phone's measurement. On five of the fifteen phones the
 bands from 100 to 160 Hz were within 10 dB of the room, so those three
 columns are upper bounds. The slopes outside the table are a model, not a
 measurement. A curve passed to any function below is a name in `CURVES` or a
@@ -2277,6 +2279,15 @@ than 500 samples late, a limited master decoding more than 0.5 dB over its
 ceiling and a tone not, agreement within 0.1 LU) still hold.
 
 ## Acknowledgements
+
+The phone-speaker tables (`loud.PHONE_CURVES`, `phone.CURVES`) are medians,
+quartiles and a two-phone mean computed from the pink-noise third-octave
+spectra that Notebookcheck (notebookcheck.net) publishes with its phone
+reviews, measured by its stated method: a calibrated measurement microphone
+15 cm from the device, pink noise, highest volume setting. Each phone was
+first referred to its own mean from 1 to 4 kHz. The statistics, the slopes
+outside the table and every figure derived from them are this library's;
+the measurements are theirs.
 
 The six constants of the K-weighting prototypes (`K_SHELF` and `K_HP` in
 `loam/mic/loud.py`) and the expressions that turn them into biquad
