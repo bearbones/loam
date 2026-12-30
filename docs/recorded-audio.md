@@ -3,12 +3,13 @@
 The rest of loam synthesises sound from numbers and a seed. `loam.mic` works on
 sound that already exists (a recorded voice, a foley take, a reference effect):
 it reads and writes files, changes the sample rate, measures level, loudness,
-noise floor, occupied band and clipping, and moves a sound to a loudness
-target. This page is the reference for the wing: its contract, its dependency
-tiers, how it keeps private recordings private, the public API, every ruler
-with its controls and the range it is valid in, the theory behind what is
-implemented, and the known limits. `tools/audition.py`, which builds a
-blind listening page from such sounds, has its own section.
+noise floor, occupied band and clipping, moves a sound to a loudness
+target, and reads a sound as a phone's own speaker plays it. This page is
+the reference for the wing: its contract, its dependency tiers, how it keeps
+private recordings private, the public API, every ruler with its controls
+and the range it is valid in, the theory behind what is implemented, and the
+known limits. `tools/audition.py`, which builds a blind listening page from
+such sounds, has its own section.
 
 Claims are tagged with their source. `(measured: name)` names the test in
 `tools/test_mic_*.py`, or the experiment under `experiments/`, that
@@ -113,8 +114,8 @@ The wing follows loam's existing rules with these differences.
 
 What works without ffmpeg: reading and writing PCM and float WAV (with
 `to_sr` and `mono`), `resample`, `warp`, the small edits, every loudness
-measure, every ruler, `info` and `level` on WAV files, and
-`phone_channel(..., aac_kbps=None)`. What needs it: reading any other
+measure, every ruler, everything in `loam.mic.phone`, `info` and `level` on
+WAV files, and `phone_channel(..., aac_kbps=None)`. What needs it: reading any other
 container, `encode`, `probe` on non-WAV files, and the AAC stage of
 `phone_channel` (measured: `test_missing_backend_is_named`,
 `test_read_options_need_no_backend`).
@@ -230,17 +231,17 @@ other way (a second mount point) is not recognised.
 
 ## Public API
 
-`import loam.mic` imports the three modules. The package's own names are the
+`import loam.mic` imports the four modules. The package's own names are the
 functions that turn a file into `(x, sr)` and back or edit samples without
 judging them, plus `MissingBackend`:
 
     read  probe  write  encode  resample  warp  to_mono  gain_db
     condition  phone_channel  sha12  guard_out  need  MissingBackend
-    files  loud  rulers
+    files  loud  phone  rulers
 
 Measures and level changes are reached through their module (`loud.integrated`,
 `loud.active_loud`, `loud.session_gain`, `loud.limit`, `loud.normalize`,
-`rulers.card`, `rulers.info`), because several
+`rulers.card`, `rulers.info`, `phone.speaker`, `phone.loss`), because several
 of their names are only clear with the module name in front
 (measured: `test_package_exports`).
 
@@ -271,7 +272,7 @@ the division to apply, because read as it stands such a buffer would measure
 | `gain_db(x, db)` | array | Scales by `10 ** (db / 20)`. |
 | `condition(x, sr, dc=True, trim_db=None, pad_s=0.0, fade_in_s=0.003, fade_out_s=0.01)` | array | In order: subtract each channel's offset (the Hann-weighted mean over the whole input, the estimate `rulers.dc_offset` reads); trim to the first and last sample within `trim_db` (negative dB) of the peak; raised-cosine fades (first and last sample exactly 0.0); pad both ends with `pad_s` of silence. Length: trimmed length plus two pads. |
 | `encode(path_out, x, sr, codec="mp3", kbit=None, to_sr=None, over="raise")` | `dict(secs, bytes, codec, kbit, sr, delay_s, frames, sha12, peak_db)` | mp3 (libmp3lame) or Ogg Vorbis (`codec="vorbis"`) through a temporary file. `secs` is the duration of the source, `len(x) / sr`. `delay_s` is measured by decoding the file just written, and `peak_db` is the true peak of that decode in dBTP, over all channels: the peak of the file as delivered, which is where a peak ceiling is checked (see `encode` under File and rate transforms). `kbit` is the bitrate of the whole file in kbit/s; `None` picks 96 per channel for mp3 and, for Vorbis, 80 per channel from 16 kHz up and 40 below. An mp3 states one of fourteen bitrates set by its rate (8 to 64 kbit/s at 8 to 12 kHz, 8 to 160 at 16 to 24 kHz, 32 to 320 from 32 kHz): a request is moved to the nearest of them and the report's `kbit` is the one the file holds. A Vorbis target libvorbis does not take at that rate raises `ValueError`. `to_sr` resamples with `resample`; ffmpeg is never asked to. An mp3 at a rate other than 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz raises. |
-| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length, for a clip of any length. Any stage may be `None`. Models the capture side, a sound recorded by a phone, for building test controls that resemble such a recording. It does not model a phone's speaker: playback through a small speaker is what `loud.PROFILES` models. |
+| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length, for a clip of any length. Any stage may be `None`. Models the capture side, a sound recorded by a phone, for building test controls that resemble such a recording. It does not model a phone's speaker: playback through a small speaker is what `loud.PROFILES` and `loam.mic.phone` model. |
 | `sha12(x)` | `str` | 12 hex digits of SHA-256 over the channel count and the samples as little-endian float64. `(n,)` and `(n, 1)` hash alike; `-0.0` hashes as `0.0`. |
 | `guard_out(path)` | `Path` | The resolved path, or `PermissionError` (see Privacy). Creates nothing. |
 | `need(tool="ffmpeg", encoder=None)` | `str` | Path of the binary, or `MissingBackend`; with `encoder`, also checks that the build offers it. |
@@ -344,6 +345,10 @@ Each entry is a dict; `phone_line` in full:
 | `phone_line` | 4th-order Butterworth high-pass at 400 Hz, first-order low-pass at 9 kHz; mono only; computed at 48 kHz | signal plus 0.55 of a copy high-passed at 1.5 kHz (first order), mean square over 100 ms blocks every 25 ms, blocks under 10 % of the mean of all blocks dropped | dB re full scale | none |
 | `phone_knock` | power response `(f/500)^4 / (1 + (f/500)^4)` applied to the spectrum of the clip and 0.1 s of silence after it; mono only | energy referred to one second | dB re full scale | -7 |
 | `laptop_220` | 4th-order Butterworth high-pass at 220 Hz | `momentary_max` | LUFS | -9 |
+
+`PHONE_BANDS_HZ` and `PHONE_CURVES` hold measured phone speakers as tables.
+No function of `loam.mic.loud` reads them; `loam.mic.phone` does (see A
+phone's own speaker).
 
 ### `loam.mic.rulers`
 
@@ -419,6 +424,236 @@ did not follow the gain (a target under the -70 LUFS gate)
   than one frame; a short sound behaves as that sound followed by silence.
 - `loam.write_wav(path, data)` raises `ValueError` unless `data` is a real
   `(n, 2)` array with finite samples.
+
+## A phone's own speaker: `loam.mic.phone`
+
+`loud.PROFILES` models a small speaker as a wall: a high-pass with a corner,
+under which a sound is gone. Measured phone speakers have a different shape,
+a tilt of some 8 dB per octave from 250 Hz up to 1.5 kHz and steeper below,
+a plateau from 2 to 8 kHz and a fall above 10 kHz. A sound is not there or
+gone on such a speaker; it is fainter by an amount that depends on where its
+energy lies. `loam.mic.phone` holds four such responses as tables and
+measures that amount.
+
+### The curves
+
+`phone.CURVES` (the same object as `loud.PHONE_CURVES`, where the numbers are
+written) holds four entries, each `dict(db, below, above)`: `db` is 23 gains
+in dB, one for each third-octave band of `phone.BANDS_HZ` (100 Hz to 16 kHz,
+nominal centres), relative to the mean of that curve's seven bands from 1 to
+4 kHz; `below` and `above` are the slopes, in dB per octave, at which the
+curve is continued under 100 Hz (12) and over 16 kHz (24).
+
+| Name | What it is | 100 Hz | 250 Hz | 500 Hz | 1 kHz | 2 kHz | 4 kHz | 8 kHz | 16 kHz |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `typical` | band-by-band median of fifteen phones | -38.0 | -20.5 | -11.2 | -3.1 | 0.8 | 2.0 | -1.8 | -17.2 |
+| `thin` | lower quartile | -42.8 | -22.7 | -15.2 | -4.7 | 0.3 | 1.1 | -4.5 | -17.8 |
+| `full` | upper quartile | -33.3 | -17.7 | -7.2 | -1.9 | 1.5 | 3.6 | -0.2 | -14.7 |
+| `moderate` | mean of the two phones measured about 10 dB quieter | -23.0 | -6.5 | -5.8 | -5.8 | 2.0 | 3.8 | 7.4 | -17.1 |
+
+The gains are statistics of published third-octave measurements of phones
+playing pink noise through their own loudspeakers, each at its highest
+volume setting, the microphone 15 cm away. On five of the fifteen phones the
+bands from 100 to 160 Hz were within 10 dB of the room, so those three
+columns are upper bounds. The slopes outside the table are a model, not a
+measurement. A curve passed to any function below is a name in `CURVES` or a
+dict in the same form; a gain of `None` or `NaN` marks a band that was not
+measured, and the curve then runs straight between its neighbours
+(measured: `test_curves_are_the_tables`).
+
+### Functions
+
+Every function takes mono and raises on 2-D input; a speaker is one channel
+and `files.to_mono` is the caller's call.
+
+| Function | Returns | Notes |
+| --- | --- | --- |
+| `curve_db(hz, curve="typical")` | dB, float or array | The curve at any frequency: straight lines between the band centres on a log-frequency axis, the two slopes outside them. 0 Hz reads `-inf` unless `below` is 0. |
+| `fir(sr, curve="typical", taps=4096)` | `(taps,)`, read-only | The curve as a minimum-phase FIR filter (cepstral method). The design is cached. |
+| `speaker(x, sr, curve="typical")` | `(n + taps - 1,)` | `x` through `fir()`, the filter's ring kept: 4096 taps up to 48 kHz, 8192 to 96 kHz, 16384 to 192 kHz. No gain is added or taken back. Nothing comes out before the input starts. |
+| `offset_db(curve="typical")` | LU | What `loss` subtracts so that white noise from 1 to 4 kHz reads 0: -1.05 for `typical`, -0.15 for `thin`, -2.11 for `full`, -1.24 for `moderate` (closed form: an integral of the curve and the K-weighting over the band). |
+| `loss(x, sr, curve="typical")` | LU | The K-weighted level of `x` minus the K-weighted level of `speaker(x)`, minus `offset_db(curve)`. Positive is fainter. Energies over the whole clip and 0.1 s after it, ungated, read as one channel. `NaN` for silence and for no samples. |
+| `relative_loss(x, sr, ref, ref_sr, curve="typical")` | LU | `loss(x)` minus `loss(ref)`, each at its own rate: how much more the phone takes from a sound than from a reference sound. The offset cancels. |
+| `biquads(sr)` | `(2, 6)` array | `BIQUADS` as second-order sections for `scipy.signal.sosfilt`: the high-pass with the gain in it, then the low-pass. Raises when `sr` is not above twice the low-pass corner. |
+| `virtual_bass(x, sr, fc=275.0, drive=6.0, blend=0.5, band=(300.0, 1000.0), gain_db=10.0, keep_low=True, curve="typical")` | `(y, report)` | Harmonics of the band under `fc`, band-passed to `band` and added at `gain_db`. `y` is `len(x)` plus a tail (1339 samples at 48 kHz by default) and is not limited. `report = dict(recovered, added, loss_before, loss_after, low_db)`: `recovered` is the rise in K-weighted level through `curve`, `added` the rise full range, both in LU; `loss_after = loss_before - recovered + added`; `low_db` is the peak of the band under `fc` in dBFS. `keep_low=False` leaves that band out of `y`. `gain_db=-inf` mutes the harmonics. |
+
+`BIQUADS = dict(hp_hz=1000.0, hp_q=0.41, lp_hz=8000.0, lp_q=0.52,
+gain_db=4.1)` is the `typical` curve as a second-order high-pass, a
+second-order low-pass and a gain, for a preview where a 4096-tap filter is
+too much. The filters are the Audio EQ Cookbook's, which a Web Audio
+`BiquadFilterNode` computes; that node takes the Q of a low-pass or a
+high-pass in decibels, 20 log10 of the figure here. The constants are a
+least-squares fit, in dB over the 23 bands, of the two filters as they run
+at 44.1 and at 48 kHz.
+
+### What a phone takes
+
+`loss` on the `typical` curve, at 48 kHz:
+
+| Sound | Loss, LU | Test |
+| --- | --- | --- |
+| White noise, 1 to 4 kHz | 0.00 (within 0.03 over three seeds, on every curve) | `test_loss_reads_zero_on_the_reference_band` |
+| Tone, 1 kHz | 4.15 | `test_loss_of_tones_is_the_table` |
+| Tone, 500 Hz | 12.25 | |
+| Tone, 300 Hz | 19.89 | |
+| Tone, 200 Hz | 24.53 | |
+| Tone, 100 Hz | 38.99 | |
+| Speech-shaped noise (power flat from 100 to 500 Hz, 9 dB per octave down above) | 8.11 (7.97 to 8.13 over three seeds) | `test_loss_of_speech_shaped_noise` |
+| The same, low-passed at 1.5 kHz (24 dB per octave) | 10.53 | |
+| The same, low-passed at 1 kHz | 12.24 | |
+| The same, low-passed at 500 Hz | 17.00 | |
+| Impact body: an 80 Hz sine decaying with a 60 ms time constant | 39.98 (38.16 at 30 ms, 41.22 at 120 ms) | `test_loss_of_impact_bodies` |
+| Impact body, 200 Hz | 24.36 | |
+| Impact body, 500 Hz | 12.26 | |
+
+The speech-shaped noise loses 8.74 LU on `thin`, 7.60 on `full` and 5.32 on
+`moderate`. A sound with the spectrum of plain speech is therefore already
+some 8 LU down on this scale, and a threshold belongs on `relative_loss`
+against such a sound, not on `loss`: the 500 Hz low-pass reads 8.9 LU more
+than the plain noise.
+
+### Controls
+
+- **Known answer**: a tone at a band centre loses the table's value there
+  less the offset, within 0.07 dB over the 23 bands of `typical`; the
+  reading is the same within 0.05 dB for a 500 Hz tone at 16, 44.1, 48 and
+  96 kHz (measured: `test_loss_of_tones_is_the_table`). `fir()` returns the
+  table at the band centres under Nyquist within 0.18 dB at 48 kHz, 0.17 at
+  44.1 kHz, 0.11 at 32 kHz and less at every lower rate, worst of the four
+  curves (0.06 dB for `typical` at 48 kHz), and within 0.2 dB between the
+  centres from 40 Hz to 0.49 of the rate (measured:
+  `test_fir_reproduces_the_table`).
+- **Negative control**: the three profiles of `loud.PROFILES` take 0.68,
+  3.01 and 0.01 dB from the 500 Hz tone that `loss` reads 12.25 LU down
+  (measured: `test_wall_profiles_miss_the_tilt`). Pink noise from 1 to
+  4 kHz reads +0.40 LU, not 0: the offset is defined on white noise
+  (measured: `test_loss_reads_zero_on_the_reference_band`). A filter of
+  1024 taps at 48 kHz is up to 0.69 dB from the table, and the default
+  4096 taps are 0.32 dB out at 96 kHz and 0.69 dB at 192 kHz: the error
+  follows `sr / taps`, which `speaker()` holds at or under 11.8 Hz
+  (measured: `test_fir_reproduces_the_table`).
+- **Identity**: a flat curve (23 zeros, both slopes 0) is one tap of 1.0,
+  and `speaker()` then returns the input followed by zeros within 1e-12
+  (measured: `test_fir_reproduces_the_table`,
+  `test_speaker_is_identity_on_a_flat_curve`). `loss` reads 0 on it, and
+  does not move with a gain or with silence round the sound (measured:
+  `test_loss_reads_zero_on_the_reference_band`).
+- **`BIQUADS`**: against the table the two filters are 0.88 dB RMS out at
+  48 kHz and 0.85 dB at 44.1 kHz, worst band 2.3 dB (160 Hz) at both; a
+  search started from the constants stays beside them. Negative control:
+  887 Hz with Q 0.46, 6145 Hz with Q 0.89 and +1.9 dB, the least-squares
+  fit of two analogue prototypes (RMS 1.15 dB, worst band 2.8 dB as
+  prototypes), are 5.1 dB out at 16 kHz as biquads at 48 kHz and 7.5 dB at
+  44.1 kHz, where the bilinear transform bends the low-pass. Register:
+  44.1 and 48 kHz; at 24, 32 and 96 kHz the worst band is 6.0 to 6.5 dB out
+  (measured: `test_biquads_follow_the_typical_curve`).
+- **`virtual_bass`**, on the 80 Hz impact body (loss 39.98 LU). Known
+  answer: the defaults recover 23.54 LU for 2.05 LU added, and the loss
+  falls to 18.49 LU; drive 1, 2, 4, 8, 12 recovers 5.1, 11.0, 18.9, 26.3,
+  29.5 LU for 0.06, 0.22, 1.01, 2.96, 4.29 LU added; `keep_low=False`
+  recovers the same and takes 2.29 LU off the level full range. The
+  harmonics of a steady 80 Hz tone are at the levels the Fourier series of
+  the nonlinearity and the band-pass give, within 0.02 dB. Negative
+  control: a plain gain of 2.05 dB recovers 2.05 LU, exactly what it adds;
+  twice the band under 250 Hz added to the sound adds 9.29 LU full range
+  for 7.54 LU on the phone; and at `blend=1` the even harmonics are absent
+  (under -250 dB). Identity: with `gain_db=-inf` the output is the input
+  followed by zeros, sample for sample; the band the split takes from an
+  80 Hz tone is the tone within 0.01 dB, and from a 1 kHz tone nothing
+  (under -90 dB); an input scaled by 0.1 gives the output scaled by 0.1 and
+  the same report (measured: `test_virtual_bass_recovers_a_thud`,
+  `test_virtual_bass_harmonics`, `test_virtual_bass_identities`).
+- **Register of `virtual_bass`**: what arrives on the phone is the pitch of
+  a low sound, not its weight. The split is linear-phase, and the
+  nonlinearity lifts its faint start ahead of a dead-start onset: on the
+  80 Hz body the output is at -21 dB re its peak in the last millisecond
+  before the onset and under -60 dB earlier than 9 ms before it (measured:
+  `test_virtual_bass_recovers_a_thud`). Two tones in the low band
+  intermodulate. The defaults lie inside the ranges the literature gives
+  (drive 4 to 8, 8 to 12 dB of gain) and have not been set by listening.
+
+### Measuring a phone: `tools/mic_phone_measure.py`
+
+    python3 tools/mic_phone_measure.py make OUT.wav [--seed N] [--force]
+    python3 tools/mic_phone_measure.py analyse REC [--mono HOW] [--seed N]
+
+`make` writes a 24-second test signal as a 24-bit WAV at 48 kHz, through
+`files.write`: a 1 ms click, an exponential sweep from 100 Hz to 20 kHz in
+5 s at -12 dBFS, a second click 6 s after the first, 6.5 s of silence, and
+three 3 s runs of pink noise at -30, -20 and -12 dBFS whose peaks are held
+at three times their RMS (the file peaks at 0.75). It refuses to replace a
+file without `--force`. `analyse` reads a recording of that signal, made at
+44.1 kHz or more with a measurement microphone, and prints JSON:
+`dict(source, sr, drift_ppm, hz, curve, over_room_db, runs)`. `curve` is an
+entry in the form of `CURVES` with the mean of its seven bands from 1 to
+4 kHz at 0, and goes to `speaker` or `loss` as it is; `null` marks a band
+not measured. `source` is the recording's `sha12`; the output names no
+file. The same two steps are `signal()`, `make()` and `analyse()` in the
+module.
+
+How it reads the recording: the sweep is found, then the two clicks; the
+recording is resampled with `files.warp` so that the clicks are 6 s apart,
+which removes the difference between the phone's clock and the recorder's;
+the sweep is divided out, which leaves an impulse response; that response
+is read through a gate of 5 ms, which shuts out later reflections and is
+used from 630 Hz up, and through a window of 150 ms, used from 160 Hz to
+1 kHz and moved to the gate's level over the three bands they share, where
+the curve is the mean of the two; the silent stretch gets
+the same treatment, and a band that does not stand 10 dB over it is
+dropped. The bands at 100 and 125 Hz are never read. `runs` holds the band
+levels of each noise run against the file's own, the run's level from 1 to
+4 kHz taken out as `gain_db`: a phone that turns its bass down as the level
+goes up shows it there.
+
+Controls, on simulated recordings (the test signal through `speaker()`,
+then a resampling, a delay and added noise):
+
+- **Known answer**: the `typical` curve with a clock 300 ppm slow, 0.37 s of
+  delay and room noise at -20 dBFS rising 9 dB per octave toward the bass.
+  The offset is read as 300 ppm within 1; the bands from 160 to 315 Hz,
+  3.6 to 8.9 dB over the room, are dropped; each band kept is within 0.1 dB
+  of the curve's band level plus what noise at its margin can add (+0.37 dB
+  at 400 Hz, 13 dB over the room) and within 0.82 dB of the table. A
+  third-octave band level is not the curve's value at the band's centre
+  where the curve bends: with no noise the bands are within 0.03 dB of the
+  band levels and 0.64 dB of the table (16 kHz). Speech-shaped noise reads
+  the same loss through the measured entry as through the table, within
+  0.3 LU. The noise run at -30 dBFS is under that room in every band and
+  reads nothing; the runs at -20 and -12 dBFS keep 13 and 14 bands
+  (measured: `test_measure_recovers_a_known_curve`,
+  `test_measure_gate_shuts_out_a_reflection`).
+- **Negative control**: kept in spite of the room, 160 and 200 Hz read 9.4
+  and 5.5 dB too high (measured: `test_measure_recovers_a_known_curve`).
+  With a clock 800 ppm fast and no resampling the bands from 8 kHz up read
+  3.4 to 10.1 dB short, their part of the response having arrived before
+  the gate opens; resampled, every band is within 0.05 dB (measured:
+  `test_measure_needs_the_clock_corrected`).
+- **Identity**: the test signal as its own recording reads an offset of 0,
+  three runs with no gain, and a curve flat within 0.31 dB (measured:
+  `test_measure_of_its_own_signal_is_flat`).
+- **Register**: an offset of 300 ppm left uncorrected moves no band by more
+  than 0.5 dB, because the gate follows the response's peak; the resampling
+  matters from several hundred ppm (measured:
+  `test_measure_needs_the_clock_corrected`). A reflection 5 ms behind the
+  direct sound and 10 dB under it moves the bands under 600 Hz by up to
+  2.1 dB and those from 630 Hz up by no more than 0.14 dB (measured:
+  `test_measure_gate_shuts_out_a_reflection`): under 600 Hz the reading
+  holds the room. The 0.31 dB of the identity is the sweep's lower edge, at
+  100 Hz, on a response still at full level there; a phone's is not. The
+  tool has been run on simulated recordings only.
+
+### Not modelled
+
+The model is the magnitude curve and nothing else. Not modelled: the
+distortion of the driver; the phone's own processing (its equaliser, its
+limiter, the protection that turns the bass down as the level goes up), so
+no function here follows a sound through such a chain at a stated playback
+level, and every result is independent of level where a real phone's is
+not; directivity; a covered port. `virtual_bass` makes harmonics with a
+nonlinearity only: it does not find the pitch of a tonal sound and
+synthesise harmonics for it. The curves were measured at one level each,
+and the extension under 100 Hz and over 16 kHz is a slope chosen, not
+measured.
 
 ## Rulers, measures and their controls
 
@@ -1851,6 +2086,9 @@ Loudness
   set on synthetic signals; none has been checked by listening.
 - The profiles of `PROFILES` model playback through a small speaker and
   `files.phone_channel` models capture by a phone.
+- `loam.mic.phone` is a magnitude curve at one level; what it leaves out is
+  listed under Not modelled in its section, and its measuring tool has been
+  run on simulated recordings only.
 
 Rulers
 
@@ -1914,7 +2152,7 @@ Running the checks
     uv run --no-project --with numpy --with scipy --with pytest \
         python -m pytest -q -rs tools/test_mic_*.py
     ruff check --select E,F,I,W,B,UP,NPY loam/mic tools/test_mic_*.py \
-        tools/audition.py
+        tools/audition.py tools/mic_phone_measure.py
     python3 dev_smoke.py; echo "exit $?"
     python3 experiments/e100_loudness_oracle.py
 

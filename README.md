@@ -102,8 +102,9 @@ dev/test_load.gd` prints `HARNESS: PASS`).
 
 `loam.mic` is the wing for sound that already exists: a recorded voice, a
 foley take, a reference effect. It reads and writes files, changes the rate,
-measures loudness, true peak, noise floor, occupied band and clipping, and
-moves a take to a loudness target. The rate travels with the signal as
+measures loudness, true peak, noise floor, occupied band and clipping,
+moves a take to a loudness target, and says how much of a sound a phone's
+own speaker keeps (`loam.mic.phone`, from tables of measured phones). The rate travels with the signal as
 `(x, sr)`, nothing is peak-normalised, its writers refuse any path inside the
 work tree except `render/`, so a recording cannot land where it could be
 committed, and what it prints names a take by a hash of its samples, not by
