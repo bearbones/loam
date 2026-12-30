@@ -14,6 +14,8 @@ House rules these tools assume but cannot enforce:
   comparisons — render comparison material with norm off.
 - Judge stereo width PER MATERIAL (a centered drum backbone is
   correct, not a failure).
+
+Rulers for RECORDED material (flat tops, floor, band): loam/mic/rulers.py.
 """
 
 import numpy as np
@@ -539,14 +541,15 @@ def beat_profile(x: np.ndarray, lo: float, hi: float,
     return (float(fr[j]), float(depth_db))
 
 
-def centroid_hz(x: np.ndarray) -> float:
+def centroid_hz(x: np.ndarray, *, sr: int = SR) -> float:
     """Spectral centroid, POWER-weighted. Earned rule: magnitude
     weighting lets thousands of tiny high bins outvote three loud
     low ones (session 33: drum centroid 62 vs 1224 Hz was the
-    honest depth claim)."""
+    honest depth claim). sr is the rate of x: loam's own unless a
+    recording says otherwise (loam/mic/rulers.py)."""
     m = _mono(x)
     p = np.abs(np.fft.rfft(m * np.hanning(len(m)))) ** 2
-    f = np.fft.rfftfreq(len(m), 1.0 / SR)
+    f = np.fft.rfftfreq(len(m), 1.0 / sr)
     return float((f * p).sum() / (p.sum() + 1e-12))
 
 
