@@ -1,9 +1,25 @@
 render/
-*.wav
-*.ogg
+# recorded sound in audio-only formats, in any letter case: a take
+# never enters the repository (docs/recorded-audio.md)
+*.[wW][aA][vV]
+*.[wW]64
+*.[aA][iI][fF]
+*.[aA][iI][fF][fF]
+*.[oO][gG][gG]
+*.[oO][gG][aA]
+*.[mM][pP]3
+*.[mM]4[aA]
+*.3[gG][pP]
+*.[aA][mM][rR]
+*.[wW][mM][aA]
+*.[fF][lL][aA][cC]
+*.[oO][pP][uU][sS]
+*.[aA][aA][cC]
+*.[wW][eE][bB][mM]
+*.[cC][aA][fF]
 !harness/assets/overcrank.ogg
 !harness/assets/cabinet/*.ogg
-*.mp3
+.venv/
 __pycache__/
 harness/.godot/
 *.blend1

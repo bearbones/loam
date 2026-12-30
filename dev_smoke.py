@@ -708,6 +708,95 @@ for _i, _md in enumerate(_tune):
 _got = [int(round(md)) for _, md in transcribe(_ph, min_sep=0.2)]
 checks.append(("ruler_transcribe", _got == _tune))
 
+
+# loam.mic, the wing for recorded sound: its modules import, a 16-bit
+# WAV survives a file and back, the loudness meter reads its reference
+# tone and the shared STFT returns what it was given. Every check is
+# guarded, so a module that is missing or raises is a FAIL line and
+# never a crash. Signals are 1 s or less, at 48 kHz because the wing
+# carries the rate with the signal and must not lean on SR.
+def _mic_block():
+    import importlib
+    import tempfile
+
+    sr = 48000
+    mods = {}
+
+    def guarded(name, fn):
+        try:
+            note = fn()
+        except Exception as e:
+            note = f"{type(e).__name__}: {e}"
+        checks.append((name, note is None))
+        if note is not None:
+            print(f"  FAIL {name}: {note}")
+
+    def imports():
+        lost = []
+        for m in ("files", "loud", "rulers"):
+            try:
+                mods[m] = importlib.import_module("loam.mic." + m)
+            except Exception as e:
+                lost.append(f"{m} ({type(e).__name__}: {e})")
+        return "; ".join(lost) or None
+
+    def wav_round_trip():
+        # once through the file puts the sound on the 16-bit grid;
+        # from there a second pass must change nothing, bytes included.
+        # Near full scale, where a writer and a reader that disagree
+        # about the scale (32767 against 32768) drift apart.
+        files = mods.get("files")
+        if files is None:
+            return "loam.mic.files did not import"
+        tt = np.arange(sr // 4) / sr
+        x = np.stack([0.95 * np.sin(2 * np.pi * 440.0 * tt),
+                0.6 * np.sin(2 * np.pi * 660.0 * tt)], axis=1)
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.wav"), os.path.join(d, "b.wav")
+            files.write(a, x, sr, bits=16)
+            y, got_sr = files.read(a)
+            files.write(b, y, sr, bits=16)
+            z, _ = files.read(b)
+            with open(a, "rb") as fa, open(b, "rb") as fb:
+                same = fa.read() == fb.read()
+        if got_sr != sr or y.shape != x.shape:
+            return f"read back {y.shape} at {got_sr}"
+        step = float(np.abs(y - x).max()) * 32768
+        if not (same and np.array_equal(y, z) and step <= 1.0):
+            return (f"bytes equal {same}, samples equal "
+                    f"{np.array_equal(y, z)}, first pass {step:.2f} steps")
+        return None
+
+    def loudness():
+        # BS.1770: a 997 Hz sine peaking at -23 dBFS in ONE channel is
+        # -26.0 LUFS (mono_as="single", the standard's reading). The
+        # wing's default, "dual", reads a mono clip as it is played,
+        # into both speakers, 3.01 LU higher.
+        x = 10 ** (-23 / 20) * np.sin(
+                2 * np.pi * 997.0 * np.arange(sr) / sr)
+        if "loud" not in mods:
+            return "loam.mic.loud did not import"
+        one = float(mods["loud"].integrated(x, sr, mono_as="single"))
+        two = float(mods["loud"].integrated(x, sr))
+        if abs(one + 26.0) <= 0.1 and abs(two + 23.0) <= 0.1:
+            return None
+        return f"{one:.2f} LUFS as one channel, {two:.2f} as two"
+
+    def stft_identity():
+        from loam.spectral import istft, stft
+        x = np.random.default_rng(100).standard_normal(sr // 2)
+        y = istft(stft(x), len(x))
+        db = 10 * np.log10(np.sum((y - x) ** 2) / np.sum(x ** 2) + 1e-300)
+        return None if db < -250.0 else f"residual {db:.1f} dB"
+
+    guarded("mic_import", imports)
+    guarded("mic_wav_round_trip", wav_round_trip)
+    guarded("mic_loudness_997", loudness)
+    guarded("mic_stft_identity", stft_identity)
+
+
+_mic_block()
+
 n_fail = sum(1 for _, g in checks if not g)
 print(f"smoke: {len(checks)} checks, {n_fail} failures, "
       f"{time.time() - t0:.1f}s")
