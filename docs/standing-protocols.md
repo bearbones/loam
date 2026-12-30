@@ -48,6 +48,24 @@ Wayfarer's Cabinet gallery).
   `tools/test_motion.py` (exact scored contact timing, no boundary jumps,
   single occupancy), `tools/test_bake.py` (`Rig` vs `bake` parity), and
   `tools/check_form_clearance.py`.
+- **Recorded sound (`loam/mic/`):** the wing works on one-shots, so seam
+  checks (`seam_report`) do not apply. For any finite `(x, sr)` and any
+  parameters a function accepts: the output is finite; its length follows the
+  documented law (`resample`: `ceil(n * to_sr / sr)`; `warp`:
+  `ceil(n / mean speed)`; `condition`: trimmed length plus two pads; `limit`,
+  `normalize`, `gain_db`, `phone_channel`: unchanged); no gain appears beyond
+  the declared one (`limit` never reads above its ceiling on `true_peak_db`,
+  `normalize` reports the gain it applied, nothing peak-normalises); neutral
+  parameters are an identity (`resample` to the same rate, `warp` at 1.0,
+  `gain_db` at 0, `condition` with `dc=False` and no fades, `limit` under the
+  ceiling, `read` then `write` at the file's own depth); and the same input
+  with the same seed gives the same output, byte for byte where a WAV is
+  written. Protocol agents read no audio except synthetic material and files
+  under `render/`, and write only under `render/` or a temporary directory
+  (the wing's writers refuse the rest of the work tree through
+  `loam.mic.files.guard_out`). Oracle for the wing:
+  `python3 -m pytest -q tools/test_mic_*.py`; reference:
+  `docs/recorded-audio.md`.
 
 ## Protocol: Mutation Testing (`mutmut` + Adversarial Blind)
 - **id**: `loam/mutation`
