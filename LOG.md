@@ -1,3 +1,30 @@
+## 2026-12-30 — loam.mic: rulers for short lines, a session gain, the decoded peak
+
+Integrated loudness is undefined under 400 ms and moves with the padding of a
+short line, so levelling barks and syllables one by one chased the block grid.
+
+- **`loud.active_loud(x, sr, rel_db=30)`**: the K-weighted level of the
+  samples that are sound, a frame for every sample. A 100 ms burst under four
+  paddings reads the same to 1e-9 dB where `integrated` moves 1.06 LU. The
+  reading belongs to its threshold (a decay reads 2.2 dB lower at 50 dB than
+  at 30), so `rel_db` is named beside it.
+- **`loud.session_loud` / `session_gain`**: one level and one static gain for
+  a set of clips from one session, with each clip's distance from the set in
+  the report so outliers show. Nothing is applied; `normalize` gains
+  `mode="active"`.
+- **`files.encode`** reports the true peak of its own decoded output: a codec
+  overshoots its source, and the ceiling is read where the listener hears it.
+- **`short_loud`** appends silence before filtering, as `event_energy` does,
+  so a click cut tight reads as it does inside silence (up to 2.35 dB higher
+  than before for a low click with no tail).
+- **Reference**: which ruler levels which material (effects, clicks, short
+  lines, long lines), with the offset between `short_loud` and `event_energy`
+  on clicks measured (8.19 to 9.02 dB, falling with click length);
+  `phone_channel` is the capture side, not playback; e100 can read
+  libebur128 as a second oracle when it is installed.
+- **Evidence**: 176 tests, `dev_smoke.py` 124 checks; two adversarial reviews
+  raised seven findings, all fixed, among them six mutations no test caught.
+
 ## 2026-12-30 — loam.mic M1: read, measure, level, write
 
 loam could synthesize and render but could not open a recording. `loam/mic/`
