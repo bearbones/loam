@@ -698,6 +698,45 @@ PROFILES = {
     "laptop_220": dict(measure="momentary", hp=(4, 220.0), limit_db=-9.0),
 }
 
+# Measured phone loudspeakers, as data: PROFILES above are models with
+# a stated corner, these are tables. Each entry is the gain in dB of a
+# phone's own speaker in the 23 third-octave bands of PHONE_BANDS_HZ,
+# relative to the mean of that phone's seven bands from 1 to 4 kHz,
+# plus the slopes (dB per octave) at which the curve is continued
+# `below` its first band and `above` its last. The gains are
+# statistics, band by band, of published third-octave measurements of
+# phones playing pink noise through their loudspeakers (fifteen
+# phones, each at its highest volume setting, the microphone 15 cm
+# away): `typical` is the median, `thin` and `full` the quartiles,
+# and `moderate` the mean of the two phones that were measured about
+# 10 dB quieter than the rest. On five of the fifteen the bands from
+# 100 to 160 Hz were within 10 dB of the room, so those three columns
+# are upper bounds. The slopes are a model, not a measurement. No
+# ruler in this module reads these tables: loam.mic.phone does
+# (phone.CURVES is this dict).
+PHONE_BANDS_HZ = (
+        100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
+        800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
+        5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0)
+PHONE_CURVES = {
+    "typical": dict(db=(
+        -38.0, -32.4, -25.9, -23.5, -20.5, -18.4, -15.7, -11.2, -8.1,
+        -5.9, -3.1, -1.6, -1.3, 0.8, 1.5, 1.5, 2.0,
+        1.2, -0.6, -1.8, -4.3, -8.7, -17.2), below=12.0, above=24.0),
+    "thin": dict(db=(
+        -42.8, -35.6, -27.8, -26.8, -22.7, -21.6, -20.5, -15.2, -13.1,
+        -7.5, -4.7, -2.2, -2.5, 0.3, 0.3, 0.7, 1.1,
+        -0.3, -2.4, -4.5, -6.1, -11.1, -17.8), below=12.0, above=24.0),
+    "full": dict(db=(
+        -33.3, -29.3, -20.1, -17.6, -17.7, -14.2, -12.9, -7.2, -6.8,
+        -4.8, -1.9, 0.2, 0.6, 1.5, 2.1, 2.4, 3.6,
+        2.9, 1.0, -0.2, -1.1, -4.6, -14.7), below=12.0, above=24.0),
+    "moderate": dict(db=(
+        -23.0, -13.2, -9.6, -6.6, -6.5, -4.8, -6.8, -5.8, -3.9,
+        -4.4, -5.8, -1.9, 0.9, 2.0, 0.7, 0.3, 3.8,
+        4.9, 8.7, 7.4, 1.9, 0.1, -17.1), below=12.0, above=24.0),
+}
+
 
 def _profile(profile) -> dict:
     if isinstance(profile, dict):

@@ -712,7 +712,8 @@ checks.append(("ruler_transcribe", _got == _tune))
 # loam.mic, the wing for recorded sound: its modules import, a 16-bit
 # WAV survives a file and back, the loudness meter reads its reference
 # tone, the level of a sound does not move with the silence round it,
-# and the shared STFT returns what it was given. Every check is
+# a phone's speaker takes from a 500 Hz tone what its table says, and
+# the shared STFT returns what it was given. Every check is
 # guarded, so a module that is missing or raises is a FAIL line and
 # never a crash. Signals are 1 s or less, at 48 kHz because the wing
 # carries the rate with the signal and must not lean on SR.
@@ -734,7 +735,7 @@ def _mic_block():
 
     def imports():
         lost = []
-        for m in ("files", "loud", "rulers"):
+        for m in ("files", "loud", "phone", "rulers"):
             try:
                 mods[m] = importlib.import_module("loam.mic." + m)
             except Exception as e:
@@ -803,6 +804,21 @@ def _mic_block():
         return (f"{a:.3f} LUFS tight, {b:.3f} in silence, set "
                 f"{rep['measured']:.3f}, gain {gain:+.3f}")
 
+    def phone_loss():
+        # the typical phone plays 500 Hz 11.2 dB under its own level
+        # from 1 to 4 kHz, and noise over that band reads -1.05 LU
+        # before the offset: 12.25 LU. A flat curve takes nothing.
+        phone = mods.get("phone")
+        if phone is None:
+            return "loam.mic.phone did not import"
+        x = 0.2 * np.sin(2 * np.pi * 500.0 * np.arange(sr) / sr)
+        x *= np.hanning(len(x))
+        flat = dict(db=(0.0,) * 23, below=0.0, above=0.0)
+        lost, none = phone.loss(x, sr), phone.loss(x, sr, flat)
+        if abs(lost - 12.25) <= 0.1 and abs(none) <= 1e-6:
+            return None
+        return f"{lost:.3f} LU on the typical curve, {none:.2e} on a flat one"
+
     def stft_identity():
         from loam.spectral import istft, stft
         x = np.random.default_rng(100).standard_normal(sr // 2)
@@ -814,6 +830,7 @@ def _mic_block():
     guarded("mic_wav_round_trip", wav_round_trip)
     guarded("mic_loudness_997", loudness)
     guarded("mic_active_loud", active)
+    guarded("mic_phone_loss", phone_loss)
     guarded("mic_stft_identity", stft_identity)
 
 

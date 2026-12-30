@@ -1930,12 +1930,12 @@ def test_guard_knows_a_tree_by_what_it_is():
 
 
 def test_package_exports():
-    """A bare `import loam.mic` brings the three modules and the
+    """A bare `import loam.mic` brings the four modules and the
     names the package promises, in a fresh interpreter."""
     code = ("import loam.mic as m; "
             "assert all(hasattr(m, n) for n in m.__all__), m.__all__; "
             "assert m.read is m.files.read and m.write is m.files.write; "
-            "m.loud.integrated; m.rulers.card; "
+            "m.loud.integrated; m.rulers.card; m.phone.speaker; "
             "assert issubclass(m.MissingBackend, RuntimeError); "
             "import sys; bad = {'parselmouth', 'torch', 'soundfile', "
             "'pyloudnorm', 'pyworld'} & set(sys.modules); "
@@ -1944,7 +1944,7 @@ def test_package_exports():
     r = subprocess.run([sys.executable, "-c", code], cwd=root,
             capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr[-400:]
-    assert int(r.stdout) == 17, r.stdout
+    assert int(r.stdout) == 18, r.stdout
 
 
 def test_writers_obey_the_guard():
