@@ -10,7 +10,9 @@ negative control; and build -> export -> join giving back the
 hashes that went in is the identity. The statistics are checked
 against exact arithmetic, the refusals each against the case that
 passes, and the page's own script is run under node where node is
-installed (the test skips with the reason where it is not).
+installed (the test skips with the reason where it is not): its
+logic alone, and the whole of it against a stand-in document whose
+controls are pressed one by one.
 
 Signals are synthetic and at most 1.6 s. Tests that need ffmpeg
 skip without it; nothing is written outside a temporary directory.
@@ -33,13 +35,14 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import unicodedata
 import unittest
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import butter, sosfilt, sosfiltfilt
+from scipy.signal import butter, lfilter, sosfilt, sosfiltfilt
 from scipy.stats import binom, multivariate_normal, norm
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +56,7 @@ MARK = "QZXJ_marker_take_7731"      # stands in for a private file name
 SR = 24000
 GAINS = (0.0, -3.0, 2.0, -6.0, 1.0, -1.0)       # dB, voice by voice
 ALLOWED = {"argparse", "base64", "hashlib", "json", "math", "os", "re",
-        "sys", "pathlib", "numpy", "scipy", "loam"}
+        "sys", "unicodedata", "pathlib", "numpy", "scipy", "loam"}
 NOTES = []
 _KEEP = []          # temporary directories that live as long as the run
 
@@ -147,6 +150,11 @@ def _refused(fn, *words) -> str:
         assert all(w in str(e) for w in words), f"{e}"
         return str(e)
     raise AssertionError("not refused")
+
+
+def _unjoined(exp: dict, key: dict, *words) -> str:
+    """join() must refuse this export beside this key."""
+    return _refused(lambda: audition.join(exp, key), *words)
 
 
 def _leaks(blob: bytes, *more) -> list:
@@ -328,6 +336,12 @@ def test_a_guessing_listener_does_not_pass_abx():
     assert keen > 0.99, f"{keen}"
     sure = sitting(1.0)
     assert sure["correct"] == 16 and sure["p"] == 2.0 ** -16, f"{sure}"
+    # p is over the trials answered: twelve right and four left alone
+    # is twelve of twelve, not twelve of sixteen
+    part = audition.stats(_verdicts("abx", _abx(data, key, 1.0, rng)[:12]
+        + [None] * 4))
+    assert (part["trials"], part["answered"], part["correct"]) == (16, 12,
+            12) and part["p"] == 2.0 ** -12 != audition.binom_tail(16, 12)
     # X is one of two hidden copies, and each trial's X is its own draw
     xs = {t["x"] for t in data["trials"]}
     assert len(xs) == 2 and not xs & {data["trials"][0]["a"],
@@ -341,7 +355,7 @@ def test_a_guessing_listener_does_not_pass_abx():
 def test_yes_no_rates_are_counts():
     """Hit rate over the items that are not foils, false-alarm rate
     over the foils, each counted here by hand."""
-    roles = ("candidate", "foil", "candidate", "foil", "candidate", "foil")
+    roles = ("candidate", "foil", "reject_pick", "foil", "candidate", "foil")
     _, _, data, key = _built("yesno", 0, roles)
     role = {e["id"]: e["role"] for e in key["items"]}
     ids = [t["play"] for t in data["trials"]]
@@ -494,9 +508,12 @@ def test_items_that_cannot_be_matched_are_refused():
 
 def test_corr_tells_a_copy_from_another_take():
     """The ruler behind the private bound. Copies read near 1,
-    whatever was done to their level, rate, length or band; other
-    takes of the same voice, a take played 6 % fast and noise read
-    far under CORR_MAX."""
+    whatever was done to their level, rate, length or band, and
+    through a speed change of 0.5 % or a rumble that only one of the
+    two carries; other takes of the same voice, a take played 6 %
+    fast and noise read far under CORR_MAX. The control for the
+    blocks is the reading with one lag for the whole sound, which
+    loses a copy played 0.2 % fast."""
     ref = np.asarray(_voice(1))
     n = len(ref)
     quiet = np.rint(files.gain_db(ref, -9.0) * 32768.0) / 32768.0
@@ -514,16 +531,43 @@ def test_corr_tells_a_copy_from_another_take():
     }
     got = {k: audition.corr(x, sr, ref, SR) for k, (x, sr) in copies.items()}
     assert all(v > 0.9999 for k, v in got.items() if k != "300 Hz to 3.4 kHz")
-    assert 0.93 < got["300 Hz to 3.4 kHz"] < 0.97, f"{got}"
+    assert 0.99 < got["300 Hz to 3.4 kHz"] < 0.999, f"{got}"
+    # a recording with rumble 5 dB over the voice, and its high-pass
+    raw = ref + 0.2 * np.sin(2 * np.pi * 30.0 * np.arange(n) / SR)
+    clean = sosfiltfilt(butter(4, 75.0, "high", fs=SR, output="sos"), raw)
+    rumble = audition.corr(clean, SR, raw, SR)
+    assert rumble > 0.9999, f"{rumble}"
+    # played a little fast or slow, at 1.6 s and at 6 s
+    long = np.asarray(_voice(1, SR, 6.0))
+    drift = [audition.corr(files.warp(x, SR, 1.0 + pct / 100.0), SR, x, SR)
+            for x, pct in ((ref, 0.05), (ref, 0.1), (ref, 0.2), (ref, 0.5),
+                (ref, -0.5), (long, 0.02), (long, 0.5))]
+    assert min(drift) > 0.93 and min(drift[:3]) > 0.98, f"{drift}"
+    one_lag = float(np.max(np.abs(audition._slide(audition._band(files.warp(
+        ref, SR, 1.002), SR), audition._band(ref, SR))[0])))
+    assert one_lag < audition.CORR_MAX < drift[2], f"{one_lag}"
     takes = [audition.corr(_voice(s), SR, ref, SR) for s in range(2, 14)]
+    # further out the voice repeats itself: of sixty takes one opens
+    # on the first take's syllable at its pitch, and reads as a copy
+    wide = sorted(audition.corr(_voice(s), SR, ref, SR)
+            for s in range(2, 62))
+    assert 0.6 < wide[-1] < 0.72 and 0.5 < wide[-2] < 0.6, f"{wide[-3:]}"
     fast = audition.corr(files.warp(ref, SR, 1.06), SR, ref, SR)
+    some = audition.corr(files.warp(ref, SR, 1.01), SR, ref, SR)
     noise = audition.corr(0.1 * np.random.default_rng(0).standard_normal(n),
             SR, ref, SR)
-    assert 0.2 < max(takes) < 0.4 and fast < 0.25 and noise < 0.05, \
+    assert 0.2 < max(takes) < 0.4 and fast < 0.25 and noise < 0.1, \
         f"{max(takes)} {fast} {noise}"
-    assert max(takes) < audition.CORR_MAX < got["300 Hz to 3.4 kHz"]
+    assert max(takes) < audition.CORR_MAX < min(drift)
+    assert fast < some < min(drift) and 0.65 < some < 0.85, f"{some}"
     assert audition.corr(ref, SR, ref, SR) == audition.corr(ref, SR, ref, SR)
     assert audition.corr(np.zeros(1000), SR, ref, SR) == 0.0
+    # a stretch 100 dB under the loudest is not judged; one 40 dB
+    # under it is
+    other = np.asarray(_voice(2))
+    faint, low = (audition.corr(other, SR, np.concatenate([ref,
+        files.gain_db(other, db)]), SR) for db in (-100.0, -40.0))
+    assert faint < 0.4 and low > 0.9999, f"{faint} {low}"
     # the register: a sound of 0.4 s is one or two syllables, and
     # another take of the same voice can pass for a copy of it
     brief = max(audition.corr(_voice(s, secs=0.4), SR, ref, SR)
@@ -531,11 +575,18 @@ def test_corr_tells_a_copy_from_another_take():
     assert brief > audition.CORR_MAX, f"{brief}"
     _note("copies: least, and through a 300-3400 Hz band",
             f"{min(v for k, v in got.items() if k != '300 Hz to 3.4 kHz'):.6f}"
-            f", {got['300 Hz to 3.4 kHz']:.3f}", "> 0.9999, 0.95")
-    _note("other takes (most of 12), 6 % fast, noise", f"{max(takes):.3f}, "
-            f"{fast:.3f}, {noise:.3f}", f"under CORR_MAX {audition.CORR_MAX}")
+            f", {got['300 Hz to 3.4 kHz']:.3f}", "> 0.9999, 0.995")
+    _note("rumble against its high-pass; 0.5 % fast at 1.6 s and 6 s",
+            f"{rumble:.4f}; {drift[3]:.3f}, {drift[6]:.3f}", "1.0000; 0.95")
+    _note("0.2 % fast with one lag for the whole sound, and by blocks",
+            f"{one_lag:.3f}, {drift[2]:.3f}", "under the bound, 0.99")
+    _note("other takes (most of 12), 1 % and 6 % fast, noise",
+            f"{max(takes):.3f}, {some:.3f}, {fast:.3f}, {noise:.3f}",
+            f"0.31, 0.77, 0.18, 0.06; CORR_MAX is {audition.CORR_MAX}")
     _note("other takes of 0.4 s (most of 12)", f"{brief:.3f}",
             "over the bound: outside the register")
+    _note("sixty other takes: the two that read highest",
+            f"{wide[-1]:.3f}, {wide[-2]:.3f}", "0.66, 0.55")
 
 
 def test_a_private_recording_is_refused_as_an_item():
@@ -557,6 +608,11 @@ def test_a_private_recording_is_refused_as_an_item():
     _refused(lambda: audition.build(manifest(h_ref), out, pool=pool),
             "correlates 1.00")
     assert _leaks(msg.encode()) == [], msg
+    # the recording played 0.2 % fast is still the recording
+    fast = files.warp(ref, SR, 1.002)
+    _refused(lambda: audition.build(manifest(files.sha12(fast)), out,
+        pool=[*pool, (fast, SR)]), "correlates 0.99")
+    assert not out.exists(), "a refused build wrote"
     # the controls: another take passes and its reading is kept; the
     # bound is the manifest's; and a reference is what it says it is
     got = audition.build(manifest(h_other), out, pool=pool)
@@ -577,24 +633,38 @@ def test_text_that_names_a_source_is_refused():
     """Nothing typed into a manifest reaches the page with a path, a
     sound file's extension, the name of a pool file or a hash in it;
     and the refusal does not repeat it."""
-    names, hashes = [f"{MARK}.wav", "ab.wav", "Evening Take.WAV"], _hashes()
+    names = [f"{MARK}.wav", "ab.wav", "Evening Take.WAV", "air.wav",
+            unicodedata.normalize("NFD", "caf\u00e9 one.wav")]
+    hashes = _hashes()
     bad = {f"Is {MARK} the cleaner one?": "the name of a file",
             f"Is {MARK.lower()}.wav clean?": "the extension",
             "Is evening take better?": "the name of a file",
+            "Is air the better one?": "the name of a file",
+            "Is caf\u00e9 one better?": "the name of a file",
             "Is AB.WAV better?": "the extension",
             "Compare with /srv/takes/one": "a path",
             "Compare with ~/takes/one": "a path",
+            "Compare with ~guest/takes/one": "a path",
             "Compare with ../raw/one": "a path",
+            "Compare with the first [/srv/takes/one]": "a path",
+            "Compare with the first:/srv/takes/one": "a path",
+            "Compare with `/srv/takes/one`": "a path",
+            "Compare with the first,/srv/takes/one": "a path",
+            "Compare with file:///srv/takes/one": "a path",
+            "Compare with //nas/takes/one": "a path",
+            "Compare with \uff0fsrv\uff0ftakes\uff0fone": "a path",
+            "Compare with C:/takes/one": "a path",
             "Compare with C:\\takes\\one": "a backslash",
             "Is line3.flac better?": "the extension",
             f"Is {hashes[2]} better?": "the sha12 of a sound"}
     for text, why in bad.items():
         got = audition._leak(text, names, hashes)
         assert got is not None and got.startswith(why), f"{text!r}: {got}"
+    # "fairer" holds a name and is not it: a name counts as a word
     for text in ("Which is the clearest?", "Yes/no: is A or B "
             "brighter?", "Heard 24/7, which tires first?", "Either / or?",
             "Is ab better?", "Is it an evening recording? Take your time.",
-            "Rate the wave of level, e.g. flat."):
+            "Rate the wave of level, e.g. flat.", "Which is the fairer?"):
         assert audition._leak(text, names, hashes) is None, text
     # through build, from a directory whose files carry the name
     with tempfile.TemporaryDirectory() as d:
@@ -602,14 +672,27 @@ def test_text_that_names_a_source_is_refused():
         clean = dict(_manifest("yesno"), items=[dict(src=h, role="candidate")
             for h in _pool_dir(pool, 3)])
         (pool / "notes.txt").write_text("not a sound")
-        for field, why in (("question", "the question"),
-                ("answers", "the second answer")):
-            text = f"Is it {MARK} 0?"
-            m = dict(clean, **{field: text if field == "question"
-                else ["Yes", text]})
+        text = f"Is it {MARK} 0?"
+        for change, why in ((dict(question=text), "the question"),
+                (dict(answers=[text, "No"]), "the first answer"),
+                (dict(answers=["Yes", text]), "the second answer")):
+            m = dict(clean, **change)
             msg = _refused(lambda m=m: audition.build(m, out, pool=pool),
                     f"{why} holds the name of a file in the pool")
             assert MARK not in msg and not out.exists(), msg
+        # a path after a bracket, and the hash of an item or of a
+        # private recording, each through build
+        held = _hashes()[4]
+        for m, why in (
+                (dict(clean, question="Clearer than the first "
+                    f"[{Path.home()}/takes/{MARK}]?"), "a path"),
+                (dict(clean, question=f"Is {clean['items'][0]['src']} it?"),
+                    "the sha12 of a sound"),
+                (dict(clean, question=f"Is it {held}?", private=[held]),
+                    "the sha12 of a sound")):
+            msg = _refused(lambda m=m: audition.build(m, out, pool=pool),
+                    f"the question holds {why}")
+            assert _leaks(msg.encode()) == [] and not out.exists(), msg
         # an item is a hash and a role, and its refusal echoes neither
         for it in (dict(src=f"{MARK}.wav", role="candidate"),
                 dict(src=_hashes()[0], role="candidate", label=MARK),
@@ -645,8 +728,14 @@ def test_manifests_that_are_refused():
         (dict(base, trials=8), "trials belongs to abx"),
         (dict(base, mode="abx", items=two, trials=0), "trials must be"),
         (dict(base, match=dict(ruler="active")), "match holds ruler"),
+        (dict(base, match=dict(ruler=["short"])), "match holds ruler"),
         (dict(base, match=dict(peak_dbtp=1.0)), "match.peak_dbtp"),
         (dict(base, match=dict(tol_lu=0.0)), "match.tol_lu"),
+        (dict(base, match=dict(tol_lu=True)), "match.tol_lu"),
+        (dict(base, mode="yesno", items=[dict(src=f"{i:012x}",
+            role="candidate") for i in range(49)]),
+            "yesno takes 1 to 48 items"),
+        (dict(base, mode="abx", items=two, trials=65), "trials must be"),
         (dict(base, private=["take one"]), "private must be a list"),
         (dict(base, corr_max=1.5), "corr_max"),
         (dict(base, seed=-1), "seed must be"),
@@ -728,6 +817,85 @@ def test_build_is_deterministic_and_carries_no_name():
         assert data["question"] == m["question"], data["question"]
 
 
+def _fake(mode: str, n: int, tag: int = 0, **more) -> dict:
+    """A manifest of n sounds that exist nowhere: enough to deal."""
+    return dict(dict(format="audition/1", mode=mode, question="Which?",
+        items=[dict(src=f"{tag:04x}{i:08x}", role="candidate")
+            for i in range(n)]), **more)
+
+
+def _sides(plan: dict, rng) -> str:
+    """One ABX deal as the side X is on, trial by trial."""
+    entries, trials = audition._deal(plan, rng)
+    src = {e["id"]: e["src"] for e in entries}
+    return "".join("A" if src[t["x"]] == src[t["a"]] else "B"
+            for t in trials)
+
+
+def test_the_deal_follows_the_manifest_and_is_fair():
+    """Known answer: over 400 sittings X is on either side half the
+    time at every trial, is the same side as the trial before half
+    the time, and the hidden copy is of each candidate alike.
+    Negative: a generator that does not know the manifest hands forty
+    manifests one answer sheet. Identity: the same manifest and seed
+    deal the same sitting."""
+    plans = [audition._plan(_fake("abx", 2, tag)) for tag in range(40)]
+    sheets = [_sides(q, audition._rng(q)) for q in plans]
+    assert len(set(sheets)) == 40, f"{len(set(sheets))} sheets for 40"
+    blind = {_sides(q, np.random.default_rng([0, 0])) for q in plans}
+    assert len(blind) == 1, "the ruler cannot fail"
+    assert sheets[0] == _sides(plans[0], audition._rng(plans[0], 0))
+    # the manifest's seed and its texts are part of what is dealt from
+    one = plans[0]
+    for change in (dict(seed=1), dict(question="Which one?"), dict(trials=8)):
+        q = audition._plan(_fake("abx", 2, 0, **change))
+        assert _sides(q, audition._rng(q))[:8] != sheets[0][:8], f"{change}"
+    sit = np.array([[c == "A" for c in _sides(one, audition._rng(one, k))]
+        for k in range(400)])
+    side = sit.mean(0)
+    same = float(np.mean(sit[:, 1:] == sit[:, :-1]))
+    assert 0.4 < side.min() and side.max() < 0.6, f"{side}"
+    assert 0.47 < same < 0.53, f"{same}"
+    # rank: which candidate is copied, and where the two copies start
+    q = audition._plan(dict(_fake("rank", 6), items=[
+        dict(it, role=r) for it, r in zip(_fake("rank", 6)["items"],
+            ("anchor", *["candidate"] * 5), strict=True)]))
+    twin, apart = [], []
+    for k in range(400):
+        entries, _ = audition._deal(q, audition._rng(q, k))
+        src = next(e["src"] for e in entries if e["copy"])
+        at = [i for i, e in enumerate(entries) if e["src"] == src]
+        twin.append(src)
+        apart.append(at[1] - at[0])
+    count = sorted(twin.count(h) for h in set(twin))
+    assert len(count) == 5 and q["items"][0]["src"] not in twin, f"{count}"
+    assert 50 < count[0] and count[-1] < 110, f"{count}"
+    near = float(np.mean(np.array(apart) == 1))
+    assert 0.21 < near < 0.36, f"{near}"
+    _note("X on side A, least and most over 16 trials; same side as the "
+            "trial before", f"{side.min():.3f}, {side.max():.3f}; "
+            f"{same:.3f}", "0.5, of 400 sittings")
+    _note("copies of each of 5 candidates; copies starting side by side",
+            f"{count}; {near:.3f}", "80 each; 2/7 = 0.286")
+
+
+def test_a_question_cannot_end_the_pages_data():
+    """The data sits in a script element, so "<" never goes in as it
+    is: a question that opens a comment and a script is shown as
+    typed and ends nothing. The control is the page without the
+    escape, which holds one script element more."""
+    text = "Is <!--<script> the louder one?"
+    out = _tmp() / "out"
+    audition.build(dict(_manifest(n=2), question=text), out, pool=_pool())
+    page = (out / "page" / "index.html").read_text(encoding="utf-8")
+    data = audition.page_data(page)
+    assert data["question"] == text and len(data["media"]) == 3, f"{data}"
+    assert page.count("<script") == 2 and "<!--" not in page
+    assert "\\u003c!--\\u003cscript>" in page, "not escaped"
+    raw = audition._PAGE.replace("__DATA__", audition._canon(data))
+    assert raw.count("<script") == 3 and "<!--" in raw, "the ruler cannot fail"
+
+
 def test_build_export_join_gives_back_the_hashes():
     """Identity, through every mode: what join() says an id was is
     the sound in that id's media file."""
@@ -756,6 +924,9 @@ def test_build_export_join_gives_back_the_hashes():
                     _hashes()[:n]), f"{rows[0]}"
             assert all(r["x"] in (r["a"], r["b"]) and r["phone"]
                     for r in rows), f"{rows[0]}"
+            x = data["trials"][3]["x"]      # an id of the page, not a side
+            _unjoined(audition.exported(data, [None] * 3 + [x] + [None] * 12),
+                    key, "answer 3 is not one")
             ids = {e["src"]: e["id"] for e in key["items"] if not e["copy"]}
             assert [ids[r["pick"]] for r in rows] == answers
             continue
@@ -772,10 +943,17 @@ def test_build_export_join_gives_back_the_hashes():
         if mode == "rank":
             assert [r["id"] for r in rows] == answers[0], "not in their order"
             assert [r["rank"] for r in rows] == list(range(1, 8))
+            assert all(r["phone"] for r in rows), "the switch was on"
         else:
             assert [r["say"] for r in rows] == answers
             assert [r["phone"] for r in rows] == [a is not None
                     for a in answers], "a trial left alone has no switch"
+            _unjoined(audition.exported(data, ["maybe"] + answers[1:]), key,
+                    "answer 0 is not one")
+            # a list that is short, or numbered out of order
+            for bent in (exp["answers"][:-1], exp["answers"][::-1]):
+                _unjoined(dict(exp, answers=bent), key,
+                        "7 answers, numbered in order")
     # the controls: another page's verdicts, and answers no page gives
     _, _, data, key = _built("rank")
     _, _, other, _ = _built("rank", 1)
@@ -783,11 +961,26 @@ def test_build_export_join_gives_back_the_hashes():
     assert other["page"] != data["page"]
     _refused(lambda: audition.join(audition.exported(other, [order]), key),
             "another page")
-    for v in (order[:-1], order[:-1] + ["s99"], "s01", [1, 2, 3, 4, 5, 6, 7]):
+    _refused(lambda: audition.join(dict(audition.exported(data, [order]),
+        mode="abx"), key), "another page")
+    for v in (order[:-1], order[:-1] + ["s99"], "s01", [1, 2, 3, 4, 5, 6, 7],
+            order + order[:1]):
         _refused(lambda v=v: audition.join(audition.exported(data, [v]), key),
                 "answer 0 is not one this page can give")
     _refused(lambda: audition.join(key, key), "in that order")
     _refused(lambda: audition.exported(data, []), "1 trials, 0 answers")
+    # a key is as build wrote it or it is refused: its page id is a
+    # digest of the rest of it
+    blank = audition.exported(data, [None])
+    for bent in (dict(key, items=key["items"][1:]), dict(key, trials=[{}]),
+            dict(key, items=[dict(key["items"][0], role="foil"),
+                *key["items"][1:]]), {k: v for k, v in key.items()
+                    if k != "trials"}, dict(key, items="s01")):
+        _refused(lambda bent=bent: audition.join(blank, bent),
+                "the key is not whole")
+    for junk in ([dict(lufs=-20.0)], "none", {_hashes()[0]: -20.0}):
+        _refused(lambda junk=junk: audition.join(blank, key, junk),
+                "readings must be")
     # nothing moved: a row per sound, no rank, and stats says so
     rows = audition.join(audition.exported(data, [None]), key)
     st = audition.stats(rows)
@@ -799,7 +992,8 @@ def test_encoded_media():
     """codec="mp3": the media and what the page carries are mp3, and
     the key states the level each decodes to. This encoder returns
     every item 0.45 dB lower, so the items still agree; an encoder
-    that moved them apart would be refused."""
+    that moves them apart (here a stand-in that takes 2 dB off one
+    item) is refused."""
     try:
         files.need("ffmpeg", "libmp3lame")
     except MissingBackend as e:
@@ -822,6 +1016,30 @@ def test_encoded_media():
     assert -0.6 < min(off) and max(off) < -0.3, f"{off}"
     assert max(off) - min(off) < 0.02, f"{off}"
     assert "decoded" not in _built("rank")[3]["items"][0], "WAV is as written"
+    real = files.encode
+
+    def lower(path, x, sr, **kw):
+        return real(path, files.gain_db(x, -2.0 * (Path(path).stem == "s02")),
+                sr, **kw)
+
+    files.encode = lower
+    try:
+        msg = _refused(lambda: audition.build(_manifest(n=3),
+            out.parent / "apart", pool=_pool(), codec="mp3"),
+            "encoded as mp3 the items read")
+    finally:
+        files.encode = real
+    assert re.search(r"read (1\.9|2\.0)\d LU apart", msg), msg
+    assert not (out.parent / "apart").exists(), "a refused build wrote"
+    # and from the command line
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "m.json").write_text(json.dumps(dict(_manifest(n=2),
+            items=[dict(src=h, role="candidate")
+                for h in _pool_dir(Path(d), 2)])))
+        code, _, err = _run("build", Path(d) / "m.json", "--out",
+                Path(d) / "o", "--codec", "mp3")
+        assert code == 0 and sorted(p.name for p in (Path(d) / "o" / "page"
+            / "media").iterdir()) == ["s01.mp3", "s02.mp3", "s03.mp3"], err
     # an encoder's refusal part-way leaves nothing behind
     odd = (files.resample(_voice(2), SR, 20000), 20000)
     m = dict(_manifest(n=2), items=[dict(src=_hashes()[0], role="candidate"),
@@ -956,6 +1174,274 @@ def test_the_phone_switch_is_two_biquads_and_a_gain():
             f"{got['lp'][2]:.3f} dB", "-6.745, -1.012")
 
 
+# the switch's response as Chrome 158's own two filters gave it
+# (getFrequencyResponse, plus the gain), read by hand: Hz, dB
+CHROME = ((100, -36.184), (300, -18.162), (887, -4.786), (2000, 0.219),
+        (6145, 0.671), (10000, -7.800))
+
+
+def _phone(x, sr: int):
+    """The Phone speaker switch in Python: the high-pass and the
+    low-pass as Web Audio defines them (the Audio EQ Cookbook's, Q
+    as a linear quality factor) and the gain."""
+    cut = audition.PHONE_TOGGLE
+    for kind in ("hp", "lp"):
+        w = 2.0 * math.pi * cut[f"{kind}_hz"] / sr
+        c, a = math.cos(w), math.sin(w) / (2.0 * cut[f"{kind}_q"])
+        b = np.array([1.0, -2.0, 1.0]) * (1.0 + c) / 2.0 if kind == "hp" \
+            else np.array([1.0, 2.0, 1.0]) * (1.0 - c) / 2.0
+        x = lfilter(b / (1.0 + a), [1.0, -2.0 * c / (1.0 + a),
+            (1.0 - a) / (1.0 + a)], x, axis=0)
+    return x * 10.0 ** (cut["gain_db"] / 20.0)
+
+
+def test_the_phone_switch_moves_the_match():
+    """The gains are set without the switch. Known answer: the model
+    of the switch has the response read from a browser's filters.
+    Through it, a take, the same take low-passed at 3.4 kHz and a
+    higher voice, matched within 0.02 LU, read 0.8 LU apart, more
+    than the tolerance, and every sound reads 6 to 7 LU lower: the
+    switch's gain does not hold the level. Negative: without the
+    switch the same check finds them together. Identity: five takes
+    of one voice stay within 0.3 LU through it."""
+    click = np.zeros(48000)
+    click[0] = 1.0
+    resp = 20.0 * np.log10(np.abs(np.fft.rfft(_phone(click, 48000))))
+    off = max(abs(resp[hz] - db) for hz, db in CHROME)
+    assert off < 0.002, f"{[round(float(resp[hz]), 3) for hz, _ in CHROME]}"
+    take = np.asarray(_voice(1))
+    dull = sosfilt(butter(4, 3400.0, fs=SR, output="sos"), take)
+    sets = {"treated": [take, dull, np.asarray(_voice(1, SR, 1.6, 200.0))],
+            "takes": [np.asarray(_voice(s)) for s in range(1, 6)]}
+    spread, drop = {}, []
+    for name, xs in sets.items():
+        out = _tmp() / "out"
+        got = audition.build(dict(_manifest(n=2), items=[dict(
+            src=files.sha12(x), role="candidate") for x in xs]), out,
+            pool=[(x, SR) for x in xs])
+        ids = {e["src"]: e["id"] for e in got["items"]}
+        heard = [files.read(out / "page" / "media" / f"{ids[files.sha12(x)]}"
+            ".wav") for x in xs]
+        dry = [loud.short_loud(y, sr) for y, sr in heard]
+        wet = [loud.short_loud(_phone(y, sr), sr) for y, sr in heard]
+        spread[name] = (max(dry) - min(dry), max(wet) - min(wet))
+        drop += [w - d for w, d in zip(wet, dry, strict=True)]
+    assert spread["treated"][0] < 0.02 and spread["takes"][0] < 0.02
+    assert 0.6 < spread["treated"][1] < 1.0, f"{spread}"
+    assert spread["treated"][1] > audition.MATCH["tol_lu"] > spread[
+            "takes"][1] and spread["takes"][1] < 0.3, f"{spread}"
+    assert -7.5 < min(drop) and max(drop) < -6.0, f"{drop}"
+    _note("model against the browser's response, worst of six",
+            f"{off:.4f} dB", "< 0.002")
+    _note("apart with the switch on: treated set, five takes",
+            f"{spread['treated'][1]:.2f}, {spread['takes'][1]:.2f} LU",
+            "0.79, 0.21; 0.001 with it off")
+    _note("each sound with the switch on", f"{min(drop):+.2f} to "
+            f"{max(drop):+.2f} LU", "-6.9 to -6.1")
+
+
+_DOM = r"""
+const vm = require("vm");
+const job = JSON.parse(require("fs").readFileSync(0, "utf8"));
+// a document with what the page's second half uses and no more. As in
+// a browser, an element taken out of the document loses the focus,
+// and one appended again is taken out first
+const doc = {activeElement: null};
+function El(tag) {
+  this.tag = tag; this.kids = []; this.at = {}; this.on = {};
+  this.parent = null; this.text = "";
+}
+El.prototype = {
+  removeChild: function (c) {
+    this.kids.splice(this.kids.indexOf(c), 1);
+    c.parent = null;
+    if (!doc.body.contains(doc.activeElement)) {
+      doc.activeElement = doc.body;
+    }
+  },
+  appendChild: function (c) {
+    if (c.parent) { c.parent.removeChild(c); }
+    c.parent = this;
+    this.kids.push(c);
+    return c;
+  },
+  contains: function (c) {
+    for (; c; c = c.parent) { if (c === this) { return true; } }
+    return false;
+  },
+  setAttribute: function (k, v) { this.at[k] = String(v); },
+  addEventListener: function (k, f) {
+    (this.on[k] = this.on[k] || []).push(f);
+  },
+  click: function () {
+    (this.on.click || []).forEach(function (f) { f({}); });
+  },
+  focus: function () {
+    if (doc.body.contains(this)) { doc.activeElement = this; }
+  },
+  get textContent() {
+    return this.text + this.kids.map(function (k) {
+      return k.textContent;
+    }).join("");
+  },
+  set textContent(v) {
+    const me = this;
+    this.kids.slice().forEach(function (k) { me.removeChild(k); });
+    this.text = v;
+  },
+  all: function (tag) {
+    return this.kids.reduce(function (out, k) {
+      return out.concat(k.all(tag));
+    }, this.tag === tag ? [this] : []);
+  }
+};
+const ids = {};
+doc.body = doc.activeElement = new El("body");
+["data", "question", "stage", "nav", "prev", "next", "phone", "save", "out",
+  "count"].forEach(function (id) {
+  ids[id] = doc.body.appendChild(new El("div"));
+});
+ids.data.text = JSON.stringify(job.data);
+doc.getElementById = function (id) { return ids[id]; };
+doc.createElement = function (tag) { return new El(tag); };
+// sounds: a decode waits until it is let through; a source is live
+// from start to stop
+const waiting = [], live = [], win = {};
+function node() {
+  return {gain: {value: 1}, frequency: {value: 0}, Q: {value: 1},
+    connect: function () {}};
+}
+const box = {document: doc, atob: atob, Blob: function () {},
+  URL: {createObjectURL: function () { return "blob:"; }},
+  addEventListener: function (k, f) { win[k] = f; },
+  AudioContext: function () {
+    return {destination: node(), createGain: node, createBiquadFilter: node,
+      resume: function () {},
+      decodeAudioData: function (b, ok) { waiting.push(ok); },
+      createBufferSource: function () {
+        const s = {connect: function () {},
+          start: function () { live.push(s); },
+          stop: function () { live.splice(live.indexOf(s), 1); }};
+        return s;
+      }};
+  }};
+box.window = box;
+vm.runInNewContext(job.script, box);
+function control(text, k) {
+  if (text[0] === "#") { return ids[text.slice(1)]; }
+  return doc.body.all("button").filter(function (b) {
+    return b.textContent === text;
+  })[k || 0];
+}
+const out = job.steps.map(function (step) {
+  const what = step[0], b = step.length > 1 ? control(step[1], step[2]) : null;
+  let held = null;
+  if (what === "click") { b.click(); }
+  if (what === "press") { doc.activeElement.click(); }
+  if (what === "focus") { b.focus(); }
+  if (what === "decode") {
+    waiting.splice(0).forEach(function (ok) { ok({}); });
+  }
+  if (what === "leave") {
+    held = false;
+    win.beforeunload({preventDefault: function () { held = true; }});
+  }
+  const a = doc.activeElement;
+  return {live: live.length, held: held, focus: a.tag + ":" + a.textContent,
+    lit: doc.body.all("button").filter(function (x) {
+      return x.at["aria-pressed"] === "true";
+    }).map(function (x) { return x.textContent; }),
+    rows: doc.body.all("li").map(function (li) {
+      return li.kids[0].textContent;
+    }),
+    v: JSON.parse(ids.out.value).answers.map(function (x) { return x.v; })};
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def _dom(mode: str, steps, edit=lambda s: s) -> list:
+    """Run the whole of a page's script under node against a stand-in
+    document and audio context, and press its controls: steps are
+    ("click" or "focus", label or "#id", which of that label), ("press",)
+    which clicks whatever has the focus, ("decode",) which lets every
+    waiting decode finish, and ("leave",) which asks the page whether
+    it may be left. Returns the state after each
+    step: the sources playing, the buttons lit, the list's order, the
+    control with the focus, the answers, and what leaving was told."""
+    out, _, data, _ = _built(mode)
+    exe = shutil.which("node")
+    if exe is None:
+        raise unittest.SkipTest("node is not on PATH; the page's script "
+                "is not run")
+    page = (out / "page" / "index.html").read_text(encoding="utf-8")
+    script = re.search(r"<script>\n(.*?)</script>", page, re.S).group(1)
+    assert script != edit(script) or edit("x") == "x", "the edit hit nothing"
+    r = subprocess.run([exe, "-e", _DOM], input=json.dumps(dict(
+        script=edit(script), data=data, steps=steps)), capture_output=True,
+        text=True, check=False, timeout=120)
+    assert r.returncode == 0, r.stderr[-800:]
+    return json.loads(r.stdout)
+
+
+def test_the_page_on_a_stand_in_document():
+    """The script's second half, pressed control by control. Each
+    behaviour has the script that lacks it as its control."""
+    # a sound asked for three times before it has decoded plays once,
+    # and one more press stops it
+    taps = [("click", "Play")] * 3 + [("decode",), ("click", "Play")]
+    got = _dom("yesno", taps)
+    assert [g["live"] for g in got] == [0, 0, 0, 1, 0], f"{got}"
+    assert got[3]["lit"] == ["Play"] and got[4]["lit"] == [], f"{got[3]}"
+    twice = _dom("yesno", taps, lambda s: s.replace(
+        "if (turn !== mine) { return; }", ""))
+    assert twice[3]["live"] == 2 and twice[4]["live"] == 1, "cannot fail"
+    got = _dom("abx", [("click", "A"), ("click", "B"), ("click", "A"),
+        ("decode",), ("click", "X"), ("decode",), ("click", "X is A")])
+    assert [g["live"] for g in got] == [0, 0, 0, 1, 0, 1, 0], f"{got}"
+    assert got[3]["lit"] == ["A"] and got[5]["lit"] == ["X"], f"{got[3]}"
+    # an answer leaves its button where it is, lit and with the focus
+    _, _, data, key = _built("abx")
+    first = data["trials"][0]
+    got = _dom("abx", [("focus", "X is A"), ("click", "X is A"),
+        ("click", "X is B")])
+    assert [g["focus"] for g in got] == ["button:X is A"] * 3, f"{got}"
+    assert [g["lit"] for g in got[1:]] == [["X is A"], ["X is B"]]
+    assert [g["v"][0] for g in got] == [None, first["a"], first["b"]]
+    # rank: a move keeps the focus on the button that made it
+    order = "ABCDEFG"
+    down = [("focus", "Down", 0)] + [("press",)] * 3
+    got = _dom("rank", down)
+    assert ["".join(g["rows"]) for g in got] == [order, "BACDEFG", "BCADEFG",
+            "BCDAEFG"], f"{got[-1]['rows']}"
+    assert [g["focus"] for g in got] == ["button:Down"] * 4, f"{got}"
+    lost = _dom("rank", down, lambda s: s.replace("me.focus();", ""))
+    assert lost[1]["focus"].startswith("body:"), "the ruler cannot fail"
+    assert "".join(lost[-1]["rows"]) == "BACDEFG", f"{lost[-1]['rows']}"
+    # rank: the order as shown is an answer once it is kept, and none
+    # before; a kept order joins as that order
+    _, _, data, key = _built("rank")
+    shown = data["trials"][0]["play"]
+    got = _dom("rank", [("click", "A"), ("decode",), ("click", "Keep order"),
+        ("click", "Up", 1)])
+    assert [g["v"][0] for g in got] == [None, None, shown, [shown[1],
+        shown[0], *shown[2:]]], f"{got}"
+    assert [("Keep order" in g["lit"]) for g in got] == [False, False, True,
+            True], f"{got}"
+    assert audition.exported(data, got[2]["v"])["answers"][0]["v"] == shown
+    st = [audition.stats(audition.join(audition.exported(data, g["v"]), key))
+            for g in got[1:3]]
+    assert [x["answered"] for x in st] == [False, True], f"{st}"
+    # leaving: the page holds on while an answer is not yet saved
+    got = _dom("yesno", [("leave",), ("click", "Yes"), ("leave",),
+        ("click", "#save"), ("leave",), ("click", "No"), ("leave",)])
+    assert [g["held"] for g in got] == [False, None, True, None, False, None,
+            True], f"{[g['held'] for g in got]}"
+    free = _dom("yesno", [("click", "Yes"), ("leave",)], lambda s: s.replace(
+        "saved = false;", ""))
+    assert free[1]["held"] is False, "the ruler cannot fail"
+
+
 # ---------------------------------------------------------- command line
 
 def _run(*args, cwd=None):
@@ -985,6 +1471,13 @@ def test_cli_builds_and_joins_and_names_no_directory():
         assert len(rows) == 5 and sorted(r.split()[:2] for r in rows[1:4]) \
             == sorted([h, r] for h, r in roles.items()), out
         assert rows[-1] == "wrote page/index.html  key.json  page/media/"
+        # --seed is build's seed: another sitting, the one build deals
+        code, _, err = _run("build", d / "m.json", "--out", d / "s1",
+                "--seed", 1)
+        other = json.loads((d / "s1" / "key.json").read_text())
+        assert code == 0 and other["seed"] == [0, 1], f"{code} {err}"
+        assert key["page"] != other["page"] == audition.build(d / "m.json",
+                d / "s1b", 1, pool=d)["page"], other["page"]
         # a sitting, written as the page writes it, and joined
         data = audition.page_data((d / "out" / "page"
             / "index.html").read_text())
@@ -998,6 +1491,13 @@ def test_cli_builds_and_joins_and_names_no_directory():
         assert got["verdicts"] == want and got["stats"] == audition.stats(
                 want), out
         assert got["stats"]["false_alarm_rate"] == 1.0, f"{got['stats']}"
+        (d / "r.json").write_text(json.dumps([dict(sha12=h, lufs=-20.0 - i)
+            for i, h in enumerate(roles)]))
+        code, out, err = _run("join", d / "v.json", d / "out" / "key.json",
+                "--json", "--readings", d / "r.json")
+        assert code == 0 and [r["readings"] for r in json.loads(out)[
+            "verdicts"]] == [dict(lufs=-20.0 - list(roles).index(r["src"]))
+                for r in want], out
         # strict JSON: a rate with nothing under it prints as null
         (d / "v0.json").write_text(json.dumps(audition.exported(data,
             [None] * 4)))
@@ -1008,8 +1508,19 @@ def test_cli_builds_and_joins_and_names_no_directory():
         code, out, err = _run("join", d / "v.json", d / "out" / "key.json")
         assert code == 0 and "false_alarm_rate: 1.0000" in out, out
         assert _leaks((out + err).encode(), d.name) == [], out
-        # refusals: one line on stderr, exit 1, no directory, no name
+        # refusals: one line on stderr, exit 1, no directory, no name;
+        # input of the wrong shape is refused the same way
+        (d / "r1.json").write_text('[{"lufs": -20.0}]')
+        (d / "r2.json").write_text('"none"')
+        (d / "m2.json").write_text(json.dumps(dict(m, match=dict(
+            ruler=["short"]))))
+        join = ("join", d / "v.json", d / "out" / "key.json", "--readings")
         for args, why in (
+                ((*join, d / "r1.json"), "readings must be"),
+                ((*join, d / "r2.json"), "readings must be"),
+                ((*join, d / "m.json"), "readings must be"),
+                (("build", d / "m2.json", "--out", d / "o2"),
+                    "match holds ruler"),
                 (("build", d / "m.json", "--out", d / "out"), "not empty"),
                 (("build", d / "none.json", "--out", d / "o2"),
                     "No such file or directory"),

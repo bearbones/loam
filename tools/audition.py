@@ -39,7 +39,9 @@ waiting for.
 
 The page's script is thin on purpose: every trial is dealt here and
 travels in the page, and exported() is the verdict file the page
-writes, in Python, which the tests hold the script to.
+writes, in Python, which the tests hold the script to. The deal is
+seeded by the manifest itself as well as by the seed (_rng), so one
+page's key says nothing about another's.
 """
 
 import argparse
@@ -50,10 +52,12 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import fftconvolve
+from scipy.ndimage import maximum_filter1d
+from scipy.signal import butter, fftconvolve, sosfiltfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loam.mic import files, loud  # noqa: E402
@@ -77,11 +81,16 @@ TRIALS_MAX = 64
 ITEMS = dict(rank=(2, 12), abx=(2, 2), yesno=(1, 48))
 GAIN_STEP_DB = 0.001                # gains are stated, and applied, to this
 
-# corr(): a copy reads 0.95 and up, another take of the same voice
-# 0.31 at most (test_corr_tells_a_copy_from_another_take), and the
-# bound sits between
+# corr(): a copy reads 0.95 and up, twelve other takes of the same
+# voice 0.31 at most (test_corr_tells_a_copy_from_another_take), and
+# the bound sits between
 CORR_MAX = 0.6
 CORR_FLOOR = 1e-6       # windows this far under the loudest are not judged
+CORR_BAND_HZ = (300.0, 3400.0)      # both sounds are read through this band
+CORR_BLOCK_S = 0.05     # the stretch of sound that gets a lag of its own
+CORR_DRIFT = 0.005      # how far that lag may move, per unit of time passed
+CORR_ENV_S = 0.01       # the envelopes that say where to look: their step
+CORR_NEAR_S = 0.03      # and how far from their best fit a block may lie
 
 # The phone-speaker switch of the page: a second-order high-pass and
 # low-pass (corner in Hz, Q as a linear quality factor) and a gain.
@@ -101,11 +110,12 @@ _HEX12 = re.compile(r"[0-9a-f]{12}\Z")
 _EXTS = ("wav", "w64", "aif", "aiff", "ogg", "oga", "mp3", "m4a", "3gp",
         "amr", "wma", "flac", "opus", "aac", "webm", "caf", "mp4", "mov",
         "mka", "npy", "npz")
-# what a path looks like in a sentence, and what to call it
+# what a path looks like in a sentence, and what to call it. A slash
+# with a letter or a digit before it ("yes/no", "24/7") or a space
+# after it ("either / or") is not one
 _PATHISH = (
     (re.compile(r"\\"), "a backslash"),
-    (re.compile(r"""(?:^|[\s"'(=])(?:~[^\s/]*|\.{1,2}|[A-Za-z]:)?/[^\s/]"""),
-        "a path"),
+    (re.compile(r"(?<!\w)/\S|~\S*/"), "a path"),
     (re.compile(rf"\.(?:{'|'.join(_EXTS)})(?!\w)", re.I),
         "the extension of a sound file"),
 )
@@ -157,7 +167,8 @@ def _plan(m: dict) -> dict:
         raise ValueError("question must be a sentence, and answers (if "
                 "given) two labels")
     match = dict(MATCH, **match) if isinstance(match, dict) else {}
-    if set(match) != set(MATCH) or match["ruler"] not in RULERS:
+    if set(match) != set(MATCH) or not isinstance(match["ruler"], str) \
+            or match["ruler"] not in RULERS:
         raise ValueError("match holds ruler (one of: "
                 f"{', '.join(RULERS)}), tol_lu, peak_dbtp and target")
     match["tol_lu"] = _number(match["tol_lu"], "match.tol_lu", 0.01, 20.0)
@@ -241,13 +252,19 @@ def _leak(text: str, names, hashes):
     the name of a WAV file of the pool (whole, or without its
     extension when that leaves three characters or more) as a word
     of its own in any letter case, or the sha12 of a sound of the
-    manifest."""
+    manifest. The text and the names are compared in one Unicode
+    form (NFKC), so a name a file system stores decomposed is found
+    however it was typed."""
+    def plain(t):
+        return unicodedata.normalize("NFKC", t).casefold()
+
+    low = plain(text)
     for rx, what in _PATHISH:
-        if rx.search(text):
+        if rx.search(low):
             return what
-    low = text.lower()
-    words = {n.lower(): "the name of a file in the pool" for n in names}
-    words.update({Path(n).stem.lower(): "the name of a file in the pool"
+    names = [plain(n) for n in names]
+    words = {n: "the name of a file in the pool" for n in names}
+    words.update({Path(n).stem: "the name of a file in the pool"
             for n in names if len(Path(n).stem) >= 3})
     words.update({h: "the sha12 of a sound" for h in hashes})
     for word, what in sorted(words.items()):
@@ -258,53 +275,120 @@ def _leak(text: str, names, hashes):
 
 # ----------------------------------------------------- the private bound
 
-def _ncc(t: np.ndarray, s: np.ndarray) -> float:
-    """corr() for one channel each, t no longer than s."""
-    m, e_t = len(t), float(t @ t)
-    if m == 0 or e_t <= 0.0 or not s.any():
-        return 0.0
+def _slide(t: np.ndarray, s: np.ndarray) -> tuple:
+    """(c, zero): t at every place along s that leaves half of t or
+    more over it. c is their inner product over the norm of t times
+    the norm of the stretch of s under it; c[zero] is t at the start
+    of s."""
+    m = len(t)
     pad = np.zeros(m // 2)
     s = np.concatenate([pad, s, pad])
     dot = fftconvolve(s, t[::-1], mode="valid")
     run = np.concatenate([[0.0], np.cumsum(s * s)])
     e_s = run[m:] - run[:-m]
     e_s = np.maximum(e_s, CORR_FLOOR * e_s.max())
-    return min(1.0, float(np.max(np.abs(dot) / np.sqrt(e_t * e_s))))
+    return dot / np.sqrt(float(t @ t) * e_s), len(pad)
+
+
+def _ncc(t: np.ndarray, s: np.ndarray, sr: int) -> float:
+    """corr() for one channel each, t no longer than s, both through
+    the band already: the larger of two readings.
+
+    Whole: the largest |c| of _slide, one lag for all of t.
+
+    By blocks: t is cut into blocks of CORR_BLOCK_S and each takes a
+    lag of its own, which may differ from the lag of the block before
+    by one sample and CORR_DRIFT of a block. The reading is the
+    largest sum, over every such run of lags, of the blocks' inner
+    products, over the norm of t times the norm of s under it. The
+    lags tried lie within CORR_NEAR_S, and the drift over half of t,
+    of where the two envelopes (RMS over CORR_ENV_S) fit best."""
+    if len(t) == 0 or not t.any() or not s.any():
+        return 0.0
+    whole = min(1.0, float(np.max(np.abs(_slide(t, s)[0]))))
+    b, h = round(CORR_BLOCK_S * sr), round(CORR_ENV_S * sr)
+    n = len(t) // max(b, 1) * b
+    if h < 1 or n < 4 * b or not t[:n].any():
+        return whole
+    env = [np.sqrt(np.add.reduceat(x * x, np.arange(0, len(x) - h + 1, h)))
+            for x in (t, s)]
+    c, zero = _slide(*env)
+    w = int(CORR_NEAR_S * sr + CORR_DRIFT * len(t) / 2)
+    lo = (int(np.argmax(c)) - zero) * h - w     # the first lag tried
+    near = np.zeros(n + 2 * w)                  # s from there on
+    i, j = max(lo, 0), min(lo + len(near), len(s))
+    if j > i:
+        near[i - lo:j - lo] = s[i:j]
+    run = np.concatenate([[0.0], np.cumsum(near * near)])
+    e_s = run[n:] - run[:2 * w + 1]
+    if e_s.max() <= 0.0:
+        return whole
+    norm = np.sqrt(float(t[:n] @ t[:n]) * np.maximum(e_s,
+        CORR_FLOOR * e_s.max()))
+    reach = 2 * (1 + math.ceil(CORR_DRIFT * b)) + 1
+    best = np.zeros((2, 2 * w + 1))             # by polarity, by lag
+    for k in range(0, n, b):
+        dot = fftconvolve(near[k:k + b + 2 * w], t[k:k + b][::-1],
+                mode="valid") / norm
+        best = maximum_filter1d(best, reach, axis=1, mode="constant",
+                cval=-np.inf) + np.stack([dot, -dot])
+    return max(whole, min(1.0, float(best.max())))
+
+
+def _band(x: np.ndarray, sr: int) -> np.ndarray:
+    """x through CORR_BAND_HZ, without delay (second order, run both
+    ways); the upper edge stays under 0.45 of the rate."""
+    lo, hi = CORR_BAND_HZ[0], min(CORR_BAND_HZ[1], 0.45 * sr)
+    if hi <= lo or len(x) < 32:
+        return x
+    return sosfiltfilt(butter(2, [lo, hi], "band", fs=sr, output="sos"), x,
+            axis=0)
 
 
 def corr(a, sr_a: int, b, sr_b: int) -> float:
-    """Largest normalised cross-correlation of two sounds, 0 to 1:
-    the shorter one slid along the longer, and at each place their
-    inner product over the norm of the shorter times the norm of the
-    stretch of the longer under it. The sign is dropped, so a copy
-    with its polarity turned reads as a copy.
+    """How much of one sound is the other, 0 to 1: a normalised
+    cross-correlation, the shorter sound slid along the longer. The
+    sign is dropped, so a copy with its polarity turned reads as a
+    copy.
 
-    Read at the lower of the two rates (files.resample takes the
-    other down), every channel of one against every channel of the
+    Both are read at the lower of the two rates (files.resample takes
+    the other down) and through CORR_BAND_HZ, 300 Hz to 3.4 kHz, so
+    that what one of them carries outside the band of a voice does
+    not count; every channel of one against every channel of the
     other, largest kept; at least half of the shorter sound overlaps
-    the longer at every place tried.
+    the longer at every place tried. The reading is the larger of
+    two (_ncc): with one lag for the whole of the shorter sound, and
+    with a lag for every CORR_BLOCK_S of it that may drift by
+    CORR_DRIFT, which follows a copy played a little fast or slow.
 
     1.0 is a copy: at any gain, at another rate, cut out of the
     longer sound or padded. Measured on the tests' speech-like
     sounds of 1.6 s (test_corr_tells_a_copy_from_another_take): a
     16-bit copy at -9 dB, the middle third and a copy at 16 kHz
-    all 1.0000; a copy through a 300 Hz to 3.4 kHz band 0.95; the
-    same take played 6 % fast 0.18; twelve other takes of the same
-    voice 0.31 at most; noise 0.02.
+    all 1.0000; a copy through a 300 Hz to 3.4 kHz band 0.995; a
+    recording with a 30 Hz rumble 5 dB over the voice against its
+    own 75 Hz high-pass 1.0000; the same take played 0.5 % fast or
+    slow 0.95, and a take of 6 s likewise; played 1 % fast 0.77 and
+    6 % fast 0.18; twelve other takes of the same voice 0.31 at
+    most; noise 0.06.
 
     Register: a second or more of sound with a moving pitch. A
     click correlates with any click, a steady tone with any tone
-    near it, and a sound of 0.4 s read 0.78 against another take of
-    its own voice. A recording that has been stretched, shifted or
-    resynthesised is no longer a copy by this measure: the bound
-    catches an original put in by mistake, and says nothing about
-    whether a treated sound can still be recognised."""
+    near it, and a sound of 0.4 s read 0.81 against another take of
+    its own voice. Two takes that open on the same syllable at the
+    same pitch read high as well: of sixty takes of the tests'
+    voice, whose every take has the same resonances, one read 0.66
+    against the first. A recording that has been stretched by
+    several per cent, shifted or resynthesised is no longer a copy
+    by this measure: the bound catches an original put in by
+    mistake, and says nothing about whether a treated sound can
+    still be recognised."""
     rate = min(int(sr_a), int(sr_b))
     a, b = (files.resample(np.asarray(x, dtype=np.float64), int(sr), rate)
             for x, sr in ((a, sr_a), (b, sr_b)))
-    a, b = (x.reshape(len(x), -1) for x in (a, b))
+    a, b = (_band(x.reshape(len(x), -1), rate) for x in (a, b))
     t, s = (a, b) if len(a) <= len(b) else (b, a)
-    return max(_ncc(t[:, i], s[:, j]) for i in range(t.shape[1])
+    return max(_ncc(t[:, i], s[:, j], rate) for i in range(t.shape[1])
             for j in range(s.shape[1]))
 
 
@@ -416,6 +500,26 @@ def _canon(doc) -> str:
             allow_nan=False)
 
 
+def _rng(plan: dict, seed: int = 0):
+    """The generator one build deals from. It is seeded by the whole
+    manifest as checked (its sounds, its texts, its own seed) and by
+    the seed argument, so two manifests do not share a deal for
+    having the same shape, and the same manifest and seed deal the
+    same sitting again."""
+    digest = hashlib.sha256(_canon(plan).encode()).digest()
+    return np.random.default_rng([int.from_bytes(digest[:8], "big"),
+        int(seed)])
+
+
+def _page_id(key: dict) -> str:
+    """Twelve hex digits over a key as it stood before its media were
+    written: all of it but `page` and the items' `decoded`."""
+    rest = dict(key, items=[{k: v for k, v in e.items() if k != "decoded"}
+        for e in key["items"]])
+    rest.pop("page", None)
+    return hashlib.sha256(_canon(rest).encode()).hexdigest()[:12]
+
+
 def _put(path, blob: bytes) -> Path:
     """Write a page or a key the way files.write writes a sound:
     past the guard, whole, under a neutral temporary name first."""
@@ -449,8 +553,10 @@ def build(manifest, out_dir, seed: int = 0, *, pool=(), codec=None) -> dict:
               format)
     out_dir   must pass files.guard_out and be empty or absent
     seed      deals the ids, the hidden copy and the trials, together
-              with the manifest's own seed: the same manifest under
-              another seed is another sitting of the same test
+              with the manifest as a whole (_rng): the same manifest
+              under another seed is another sitting of the same test,
+              and another manifest is dealt afresh under any seed
+              (test_the_deal_follows_the_manifest_and_is_fair)
     pool      where a sha12 is looked up: a directory of WAV files,
               or (x, sr) pairs
     codec     None writes 16-bit WAV at each item's own rate; "mp3"
@@ -499,15 +605,14 @@ def build(manifest, out_dir, seed: int = 0, *, pool=(), codec=None) -> dict:
     target, levels = _levels(plan, sounds)
     level = {it["src"]: lv for it, lv in zip(plan["items"], levels,
         strict=True)}
-    entries, trials = _deal(plan, np.random.default_rng(
-        [plan["seed"], int(seed)]))
+    entries, trials = _deal(plan, _rng(plan, seed))
     items = [dict(e, **level[e["src"]]) for e in entries]
     key = dict(format=KEY_FORMAT, mode=plan["mode"], kind=plan["kind"],
             seed=[plan["seed"], int(seed)], codec=codec, items=items,
             match=dict(plan["match"], target=target), trials=trials,
             corr=dict(bound=plan["corr_max"], worst=round(worst, 4),
                 private=plan["private"]))
-    key["page"] = hashlib.sha256(_canon(key).encode()).hexdigest()[:12]
+    key["page"] = _page_id(key)
     made, media, ruler = [], {}, RULERS[plan["match"]["ruler"]]
     try:
         for e in items:
@@ -557,9 +662,10 @@ def build(manifest, out_dir, seed: int = 0, *, pool=(), codec=None) -> dict:
 def exported(data: dict, answers, phone=False) -> dict:
     """The verdict file the page writes, for a listener who gave
     `answers`: one per trial of data (page_data), None where a trial
-    was left alone. An answer is, by mode: rank, the trial's ids
-    from first to last; abx, the id of the side taken for X (the
-    trial's a or b); yesno, "yes" or "no". phone says whether the
+    was left alone (in rank, a list nobody moved or kept). An answer
+    is, by mode: rank, the trial's ids from first to last; abx, the
+    id of the side taken for X (the trial's a or b); yesno, "yes" or
+    "no". phone says whether the
     phone-speaker switch was on, for all answers or one by one.
 
     This is the format's definition. The page's script builds the
@@ -587,7 +693,8 @@ def join(export, key, readings=None) -> list:
 
     rank   a row per sound, in the listener's order: dict(mode, id,
            src, role, copy, gain_db, rank, phone, readings); rank is
-           1 for the first and None when nothing was moved.
+           1 for the first and None when the order was neither moved
+           nor kept.
     yesno  a row per trial: dict(mode, trial, id, src, role, copy,
            gain_db, say, phone, readings); say is "yes", "no" or
            None.
@@ -596,20 +703,32 @@ def join(export, key, readings=None) -> list:
            None for a trial left alone.
 
     Raises ValueError when the file is not this key's (the page ids
-    differ), or holds an answer the page cannot give."""
+    differ), when it holds an answer the page cannot give, and when
+    the key is not as build wrote it (its page id is a digest of the
+    rest of it)."""
     exp, key = _load(export, "the export"), _load(key, "the key")
     if exp.get("format") != VERDICT_FORMAT or key.get("format") != KEY_FORMAT:
         raise ValueError(f"join takes a {VERDICT_FORMAT} file and a "
                 f"{KEY_FORMAT} file, in that order")
-    if not {"page", "mode", "items", "trials"} <= set(key):
-        raise ValueError("the key is not whole")
+    try:
+        whole = key["page"] == _page_id(key)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        whole = False
+    if not whole:
+        raise ValueError("the key is not whole: its page id does not "
+                "follow from the rest of it")
     if exp.get("page") != key["page"] or exp.get("mode") != key["mode"]:
         raise ValueError("these verdicts are from another page than the "
                 "one this key was made with")
-    if isinstance(readings, list):
+    if isinstance(readings, list) and all(isinstance(r, dict)
+            and isinstance(r.get("sha12"), str) for r in readings):
         readings = {r["sha12"]: {k: v for k, v in r.items() if k != "sha12"}
                 for r in readings}
-    readings = readings or {}
+    readings = {} if readings is None else readings
+    if not isinstance(readings, dict) or not all(isinstance(v, dict)
+            for v in readings.values()):
+        raise ValueError("readings must be {sha12: {...}}, or a list of "
+                "objects that each hold sha12")
     by_id = {e["id"]: e for e in key["items"]}
     answers, trials = exp.get("answers"), key["trials"]
     if not isinstance(answers, list) or len(answers) != len(trials) or any(
@@ -724,7 +843,8 @@ def stats(verdicts) -> dict:
 # for nothing, so it runs from a file as well as from a server. Its
 # text is the manifest's question and the names of its controls. The
 # script's first half, down to the test for `document`, is plain
-# logic, and the tests run it under node.
+# logic, and the tests run it under node; they run the second half
+# there too, against a stand-in document and audio context.
 
 _PAGE = """<!doctype html>
 <html lang="en">
@@ -733,7 +853,7 @@ _PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Audition</title>
 <style>
-:root { color-scheme: light dark; }
+:root { color-scheme: light dark; overscroll-behavior-y: contain; }
 body { font: 1.05rem/1.4 system-ui, sans-serif; margin: 0 auto;
   max-width: 34rem; padding: 1rem; }
 h1 { font-size: 1.25rem; font-weight: 600; }
@@ -781,11 +901,16 @@ function verdicts(state) {
     })};
 }
 
-function moved(order, i, by) {
-  var j = i + by, out = order.slice();
+function order(state, t) {
+  var a = state.answers[t];
+  return a ? a.v : state.data.trials[t].play;
+}
+
+function moved(now, i, by) {
+  var j = i + by, out = now.slice();
   if (j < 0 || j >= out.length) { return out; }
-  out[i] = order[j];
-  out[j] = order[i];
+  out[i] = now[j];
+  out[j] = now[i];
   return out;
 }
 
@@ -814,12 +939,13 @@ function wire(ctx, p) {
 }
 
 root.Audition = {fresh: fresh, put: put, verdicts: verdicts,
-  moved: moved, wire: wire};
+  order: order, moved: moved, wire: wire};
 if (typeof document === "undefined") { return; }
 
 function $(id) { return document.getElementById(id); }
 var data = JSON.parse($("data").textContent), state = fresh(data);
 var ctx = null, graph = null, source = null, lit = null, sounds = {};
+var turn = 0, saved = true;
 
 function el(tag, text) {
   var e = document.createElement(tag);
@@ -841,6 +967,7 @@ function light(b) {
 }
 
 function stop() {
+  turn += 1;  /* a sound asked for and not yet decoded is not wanted */
   if (source) {
     source.onended = null;
     try { source.stop(0); } catch (e) { /* never started */ }
@@ -855,16 +982,16 @@ function bytes(b64) {
   return a.buffer;
 }
 
-function load(id, then) {
+function load(id, then, fail) {
   if (sounds[id]) { then(sounds[id]); return; }
   ctx.decodeAudioData(bytes(data.media[id].b64), function (buf) {
     sounds[id] = buf;
     then(buf);
-  }, function () { light(null); });
+  }, fail);
 }
 
 function play(id, b) {
-  var again = lit === b;
+  var again = lit === b, mine;
   stop();
   if (again) { return; }
   if (!ctx) {
@@ -874,13 +1001,16 @@ function play(id, b) {
   }
   if (ctx.resume) { ctx.resume(); }
   light(b);
+  mine = turn;
   load(id, function (buf) {
-    if (lit !== b) { return; }
+    if (turn !== mine) { return; }
     source = ctx.createBufferSource();
     source.buffer = buf;
     source.connect(graph.input);
     source.onended = function () { source = null; light(null); };
     source.start(0);
+  }, function () {
+    if (turn === mine) { light(null); }
   });
 }
 
@@ -906,36 +1036,58 @@ function step(by) {
   if (t >= 0 && t < data.trials.length) { state.at = t; show(); }
 }
 
-function choice(name, v) {
-  var a = state.answers[state.at];
-  var b = button(name, function () {
-    put(state, state.at, v);
-    show();
+function answer(t, v) {
+  put(state, t, v);
+  saved = false;
+  report();
+}
+
+/* the buttons of a trial stay where they are when one is pressed,
+   so the one pressed keeps the keyboard */
+function choices(t, pairs) {
+  var made = [];
+  function mark() {
+    var a = state.answers[t];
+    made.forEach(function (m) {
+      m.b.setAttribute("aria-pressed", a && a.v === m.v ? "true" : "false");
+    });
+  }
+  pairs.forEach(function (p) {
+    made.push({v: p[1], b: button(p[0], function () {
+      stop();
+      answer(t, p[1]);
+      mark();
+    })});
   });
-  b.setAttribute("aria-pressed", a && a.v === v ? "true" : "false");
-  return b;
+  mark();
+  return row(made.map(function (m) { return m.b; }));
 }
 
 function ranking(t, trial) {
-  var list = el("ol"), rows = {};
-  function order() {
-    return state.answers[t] ? state.answers[t].v : trial.play;
+  var list = el("ol"), rows = {}, kept;
+  function draw() {
+    order(state, t).forEach(function (i) { list.appendChild(rows[i]); });
+    kept.setAttribute("aria-pressed", state.answers[t] ? "true" : "false");
   }
-  function move(id, by) {
-    var now = order();
-    put(state, t, moved(now, now.indexOf(id), by));
-    order().forEach(function (i) { list.appendChild(rows[i]); });
-    report();
+  function move(id, by, me) {
+    var now = order(state, t);
+    answer(t, moved(now, now.indexOf(id), by));
+    draw();
+    me.focus();
   }
   trial.play.forEach(function (id, k) {
     var li = el("li");
     li.appendChild(player(id, String.fromCharCode(65 + k)));
-    li.appendChild(button("Up", function () { move(id, -1); }));
-    li.appendChild(button("Down", function () { move(id, 1); }));
+    li.appendChild(button("Up", function (me) { move(id, -1, me); }));
+    li.appendChild(button("Down", function (me) { move(id, 1, me); }));
     rows[id] = li;
   });
-  order().forEach(function (i) { list.appendChild(rows[i]); });
-  return list;
+  kept = button("Keep order", function () {
+    answer(t, order(state, t));
+    draw();
+  });
+  draw();
+  return [list, row([kept])];
 }
 
 function show() {
@@ -943,16 +1095,16 @@ function show() {
   stop();
   stage.textContent = "";
   if (data.mode === "rank") {
-    stage.appendChild(ranking(t, trial));
+    ranking(t, trial).forEach(function (e) { stage.appendChild(e); });
   } else if (data.mode === "abx") {
     stage.appendChild(row([player(trial.a, "A"), player(trial.b, "B"),
       player(trial.x, "X")]));
-    stage.appendChild(row([choice("X is A", trial.a),
-      choice("X is B", trial.b)]));
+    stage.appendChild(choices(t, [["X is A", trial.a],
+      ["X is B", trial.b]]));
   } else {
     stage.appendChild(row([player(trial.play, "Play")]));
-    stage.appendChild(row([choice(data.answers[0], "yes"),
-      choice(data.answers[1], "no")]));
+    stage.appendChild(choices(t, [[data.answers[0], "yes"],
+      [data.answers[1], "no"]]));
   }
   $("count").textContent = (t + 1) + " / " + data.trials.length;
   report();
@@ -967,8 +1119,15 @@ $("phone").addEventListener("change", function () {
   state.phone = $("phone").checked;
   if (graph) { graph.set(state.phone); }
 });
+window.addEventListener("beforeunload", function (e) {
+  if (!saved) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 $("save").addEventListener("click", function () {
   var a = el("a");
+  saved = true;
   a.href = URL.createObjectURL(new Blob([$("out").value],
     {type: "application/json"}));
   a.download = "verdicts-" + data.page + ".json";
@@ -989,7 +1148,8 @@ show();
 def _why(e: Exception) -> str:
     """An error as one line with no directory in it: the operating
     system's messages carry the whole path, the guard's the part
-    inside the tree."""
+    inside the tree. Input of the wrong shape is a ValueError by the
+    time it gets here (_plan, join), never a traceback."""
     if isinstance(e, PermissionError) and not e.strerror:
         return "inside the work tree: write under render/ or outside it"
     if isinstance(e, OSError) and e.strerror:
