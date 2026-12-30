@@ -9,6 +9,7 @@ ffmpeg binary skip with the reason when it is absent; nothing is
 written outside a temporary directory.
 """
 import contextlib
+import errno
 import getpass
 import hashlib
 import os
@@ -27,7 +28,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import firwin, hilbert, resample_poly
+from scipy.signal import butter, firwin, hilbert, resample_poly, sosfiltfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loam.mic import MissingBackend, files
@@ -414,11 +415,20 @@ def test_read_takes_the_width_from_the_bits():
             p.write_bytes(blob)
             got = files.probe(p)
         assert (got["codec"], got["frames"]) == ("pcm_s16le", 8), f"{got}"
-    # negative control: believing the block align, as the reader did,
-    # turns the same file into 8-bit or 32-bit garbage
-    for align, dtype in ((2, np.uint8), (8, "<i4")):
-        wrong = np.frombuffer(ints.tobytes(), dtype)
-        assert len(wrong) != ints.size, f"{align}: {len(wrong)}"
+    # negative control: the same bytes decoded at the width each wrong
+    # block align states (align / channels: 1 byte, 4 bytes), by the
+    # reader's own decoder, are not the samples that were written. So
+    # the known answer above is one a reader that believed nBlockAlign
+    # would fail
+    for align in (2, 8):
+        blob = _riff(struct.pack("<HHIIHH", 1, 2, 8000, 32000, align, 16),
+                ints.tobytes())
+        end, tag, ch, _, width, _, off, size = files._wav_parse(blob)
+        assert (width, ch) == (2, 2), f"nBlockAlign {align}: width {width}"
+        wrong = files._wav_samples(blob, end, tag, ch, align // ch, off, size)
+        assert wrong.shape != want.shape or not np.array_equal(wrong, want), \
+            f"nBlockAlign {align}: the control decodes the same"
+        assert wrong.shape == (32 // align, 2), f"{align}: {wrong.shape}"
     # where the block align does mean something it is still believed:
     # an extensible container wider than its valid bits
     x, _ = _read_bytes(_riff(_fmt_ext(1, 1, 48000, 24, width=4),
@@ -455,6 +465,41 @@ def test_read_refuses_an_absurd_rate():
         for sr in (files.RATE_MIN, files.RATE_MAX):
             p.write_bytes(_riff(_fmt(1, 1, sr, 16), body))
             assert files.read(p)[1] == sr == files.probe(p)["sr"]
+
+
+def test_write_takes_the_rates_read_takes():
+    """A file this module wrote is one it reads back: write() refuses
+    a rate outside the span read() and probe() accept, with a
+    ValueError, before anything is created."""
+    x = np.array([0.0, 0.5, -0.5, 0.25])
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "r.wav"
+        for sr in (1, 500, files.RATE_MIN - 1, files.RATE_MAX + 1, 800000,
+                5_000_000_000):
+            for bits in (16, 32):
+                try:
+                    files.write(p, x, sr, bits=bits)
+                except ValueError as e:
+                    assert f"{sr} Hz" in str(e), f"{e}"
+                else:
+                    raise AssertionError(f"wrote a WAV at {sr} Hz")
+                assert not p.exists(), f"{sr}: a refused write left a file"
+        # the ends of the span are written, and read back as written
+        for sr in (files.RATE_MIN, files.RATE_MAX):
+            r = files.write(p, x, sr, bits=24)
+            y, back = files.read(p)
+            assert back == sr == r["sr"] == files.probe(p)["sr"]
+            assert r["sha12"] == files.sha12(y), f"{sr}: {r}"
+        # negative control: the header such a rate would have made is
+        # one read() refuses
+        p.write_bytes(_riff(_fmt(1, 1, 500, 16), struct.pack("<4h", 1, 2, 3,
+                4)))
+        try:
+            files.read(p)
+        except ValueError as e:
+            assert "sample rate" in str(e), f"{e}"
+        else:
+            raise AssertionError("read() took 500 Hz")
 
 
 def test_read_agrees_with_stdlib_wave():
@@ -1151,6 +1196,95 @@ def test_missing_backend_is_named():
         assert not (Path(d) / "o.mp3").exists(), "a failed encode left a file"
 
 
+def test_need_checks_the_encoder_too():
+    """need() returns the binary's path, and with an encoder name it
+    also asks the build: a minimal ffmpeg has no mp3 or Vorbis
+    library, and a test that needs one must skip, not fail."""
+    exe = _ffmpeg()
+    assert exe == shutil.which("ffmpeg") and Path(exe).is_file(), exe
+    assert files.need("ffprobe" if shutil.which("ffprobe") else "ffmpeg")
+    # an encoder every build has
+    assert "pcm_s16le" in files._encoders(exe), "the encoder list is empty"
+    assert files.need("ffmpeg", "pcm_s16le") == exe
+    # negative control: one no build has
+    try:
+        files.need("ffmpeg", "no_such_encoder_xyz")
+    except MissingBackend as e:
+        assert "no_such_encoder_xyz" in str(e) and "full build" in str(e), e
+    else:
+        raise AssertionError("need() vouched for an encoder nobody has")
+    assert "no_such_encoder_xyz" not in files._encoders(exe)
+    # ... which the skip helper turns into a skip with that reason
+    try:
+        _ffmpeg("no_such_encoder_xyz")
+    except unittest.SkipTest as e:
+        assert "no_such_encoder_xyz" in str(e), f"{e}"
+    else:
+        raise AssertionError("a test needing a missing encoder would run")
+    # a tool that is not installed is named, encoder or no encoder
+    for enc in (None, "pcm_s16le"):
+        try:
+            files.need("no_such_tool_xyz", enc)
+        except MissingBackend as e:
+            assert "no_such_tool_xyz is not on PATH" in str(e), f"{e}"
+        else:
+            raise AssertionError("need() found a tool that is not there")
+
+
+def test_read_refuses_a_playlist():
+    """A take is the samples of one file. ffmpeg follows an HLS
+    playlist to any local path it names, and an ffconcat script
+    (under any extension) to its neighbours, and returns THEIR audio
+    for the file it was given."""
+    exe = _ffmpeg()
+    sr = 16000
+    with tempfile.TemporaryDirectory() as d:
+        top = Path(d).resolve()
+        (top / "elsewhere").mkdir()
+        other, near = top / "elsewhere" / f"{MARK}.wav", top / "near.wav"
+        files.write(other, _tone(660.0, sr, 0.5), sr)
+        files.write(near, _tone(330.0, sr, 0.5), sr)
+        hls, cat = top / "a.m3u8", top / "effect.mp3"
+        hls.write_text("#EXTM3U\n#EXT-X-TARGETDURATION:10\n"
+                "#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:0.5,\n"
+                f"{other}\n#EXT-X-ENDLIST\n")
+        cat.write_text("ffconcat version 1.0\nfile 'near.wav'\n")
+        # negative control: ffmpeg, asked the plain way, does decode
+        # the other file's half second through each of them
+        for src in (hls, cat):
+            raw = subprocess.run([exe, "-v", "error", "-i", str(src), "-f",
+                    "s16le", "-"], capture_output=True, check=False)
+            assert len(raw.stdout) == 2 * sr // 2, \
+                f"{src.name}: the control read {len(raw.stdout)} bytes"
+        for src in (hls, cat):
+            for hide in (False, True):
+                for call in (files.read, files.probe):
+                    try:
+                        if hide:
+                            with _no_ffprobe():
+                                call(src)
+                        else:
+                            call(src)
+                    except ValueError as e:
+                        text = str(e)
+                    else:
+                        raise AssertionError(f"{src.name} was read as audio")
+                    assert "playlist or script" in text, text
+                    assert MARK not in text and str(top) not in text, text
+        # identity: the files they name are sound files and read as such
+        assert files.read(near)[1] == sr and len(files.read(other)[0]) == 8000
+    # the rule itself, on ffmpeg's names for what it found
+    for fmt in ("wav", "mp3", "ogg", "mov,mp4,m4a,3gp,3g2,mj2", "aac", ""):
+        files._one_file(fmt)
+    for fmt in ("hls", "concat", "dash", "hls,applehttp"):
+        try:
+            files._one_file(fmt)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{fmt} passed for a sound file")
+
+
 def test_read_through_ffmpeg():
     exe = _ffmpeg()
     x = np.stack([_tone(300.0, 22050, 0.5), 0.5 * _noise(22050, 0.5),
@@ -1277,6 +1411,98 @@ def test_encode_mp3_and_vorbis():
         assert not (Path(d) / "bad.mp3").exists(), "a refused encode wrote"
 
 
+def _mp3_stream_kbit(blob: bytes) -> int:
+    """The bitrate the SECOND frame of an mp3 states (the first is
+    the gapless header frame), read from its header by the tables of
+    ISO 11172-3 and 13818-3."""
+    v1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+    v2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+    rates = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000),
+            0: (11025, 12000, 8000)}
+    seen, pos = [], 0
+    while len(seen) < 2:
+        h = struct.unpack_from(">I", blob, pos)[0]
+        assert h >> 21 == 0x7FF and (h >> 17) & 3 == 1, f"no frame at {pos}"
+        ver, pad = (h >> 19) & 3, (h >> 9) & 1
+        kbit = (v1 if ver == 3 else v2)[(h >> 12) & 15]
+        sr = rates[ver][(h >> 10) & 3]
+        seen.append(kbit)
+        pos += (144 if ver == 3 else 72) * kbit * 1000 // sr + pad
+    return seen[1]
+
+
+def test_encode_reports_the_bitrate_the_file_holds():
+    """An mp3 states one of fourteen bitrates, and which fourteen
+    depends on its rate; LAME moves any other request to the nearest
+    without a word. The report states what the file holds. And the
+    defaults are ones the encoders take at every rate they hold."""
+    _ffmpeg("libmp3lame", "libvorbis")
+    sr = 48000
+    x = _tone_noise(sr, 1.5)
+    st = np.stack([x, x[::-1]], axis=1)
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "a.mp3"
+        # (rate, channels, kbit asked) -> kbit held
+        table = (((8000, 1, None), 64), ((8000, 2, None), 64),
+                ((12000, 1, None), 64), ((16000, 1, None), 96),
+                ((16000, 2, None), 160), ((24000, 2, None), 160),
+                ((32000, 2, None), 192), ((48000, 1, None), 96),
+                ((48000, 1, 100), 96), ((48000, 1, 104), 96),
+                ((48000, 1, 150), 160), ((48000, 2, 400), 320),
+                ((48000, 1, 8), 32), ((24000, 1, 150), 144),
+                ((11025, 1, 20), 16), ((8000, 1, 300), 64))
+        for (rate, ch, ask), want in table:
+            r = files.encode(p, x if ch == 1 else st, sr, kbit=ask,
+                    to_sr=rate)
+            held = _mp3_stream_kbit(p.read_bytes())
+            assert r["kbit"] == want == held, \
+                f"{rate} Hz, {ch} ch, asked {ask}: says {r['kbit']}, " \
+                f"holds {held}"
+            # ... and the file is the size that bitrate makes (plus
+            # the header frame and the padding of a short clip)
+            size = r["bytes"] * 8 / 1000 / r["secs"] / r["kbit"]
+            assert 0.95 < size < 1.2, f"{rate} {ch} {ask}: {size}"
+        # negative control: the request as it was asked is not what an
+        # 8 kHz mp3 holds, so a report of the request (96, 192)
+        # overstates the file by half as much again or by three times
+        r = files.encode(p, st, sr, to_sr=8000)
+        assert r["bytes"] * 8 / 1000 / r["secs"] / (files.MP3_KBIT * 2) < 0.4
+        # Vorbis at the low rates: the default is one libvorbis takes
+        # (80 per channel is refused under 16 kHz), mono and stereo,
+        # and the decode is the source
+        q = Path(d) / "a.ogg"
+        for rate in (8000, 11025, 12000, 16000, 22050):
+            want = 40 if rate < 16000 else 80
+            for ch, sig in ((1, x), (2, st)):
+                r = files.encode(q, sig, sr, codec="vorbis", to_sr=rate)
+                assert r["kbit"] == want * ch and r["sr"] == rate, f"{r}"
+                y, ysr = files.read(q)
+                ref = files.resample(sig, sr, rate)
+                assert ysr == rate and y.shape == ref.shape, f"{y.shape}"
+                c = _corr(ref.reshape(len(ref), -1)[:, 0],
+                        y.reshape(len(y), -1)[:, 0])
+                assert c > 0.9, f"vorbis at {rate} Hz, {ch} ch: {c}"
+        assert files.VORBIS_KBIT == ((16000, 40), (None, 80))
+        # a target libvorbis does not take is refused in words that
+        # say what to change, and nothing is left behind
+        for kw in (dict(kbit=80, to_sr=8000), dict(kbit=500, to_sr=16000)):
+            try:
+                files.encode(Path(d) / "bad.ogg", x, sr, codec="vorbis", **kw)
+            except ValueError as e:
+                assert "libvorbis does not take" in str(e), f"{e}"
+                assert str(d) not in str(e), f"{e}"
+            else:
+                raise AssertionError(f"vorbis took {kw}")
+        for codec in ("mp3", "vorbis"):
+            try:
+                files.encode(Path(d) / "bad.ogg", x, sr, codec=codec, kbit=0)
+            except ValueError as e:
+                assert "kbit" in str(e), f"{e}"
+            else:
+                raise AssertionError(f"{codec} took 0 kbit/s")
+        assert not (Path(d) / "bad.ogg").exists(), "a refused encode wrote"
+
+
 def test_encode_writes_no_tags():
     exe = _ffmpeg("libmp3lame", "libvorbis")
     x = _tone_noise(44100)
@@ -1371,6 +1597,20 @@ def test_phone_channel_filters():
         pass
     else:
         raise AssertionError("stereo was accepted")
+    # a clip of any length comes back at its length: the filters' end
+    # padding is what the clip allows, and from 16 samples up (the
+    # most scipy's own padding asks for) nothing has changed
+    rng = np.random.default_rng(4)
+    hp = butter(2, 120.0, "high", fs=sr, output="sos")
+    lp = butter(4, 7200.0, "low", fs=sr, output="sos")
+    for n in (0, 1, 2, 9, 10, 15, 16, 17, 400):
+        v = 0.1 * rng.standard_normal(n)
+        y = files.phone_channel(v, sr, aac_kbps=None)
+        assert y.shape == (n,) and np.all(np.isfinite(y)), f"{n}: {y.shape}"
+        if n >= 16:
+            assert np.array_equal(y, sosfiltfilt(lp, sosfiltfilt(hp, v))), n
+    # no samples in, no samples out, with or without the codec
+    assert files.phone_channel(np.zeros(0), sr).shape == (0,)
 
 
 def test_phone_channel_codec_round_trip():
@@ -1423,7 +1663,10 @@ def test_guard_out():
                 root / "tools" / "sub" / "take.ogg",
                 root / "render_evil" / "take.wav",      # prefix, not parent
                 root / "render" / ".." / "loam" / "take.wav",
-                link / "take.wav")                      # symlink into tree
+                link / "take.wav",                      # symlink into tree
+                root / "render",        # the name git ignores as a directory
+                root / "render" / "x" / ".." / ".." / "render",
+                root / "Render" / "take.wav", root)
         for p in refused:
             try:
                 files.guard_out(p)
@@ -1549,6 +1792,91 @@ def test_guard_covers_every_worktree_of_the_repository():
             assert files._main_tree(lone) is None
 
 
+def test_guard_takes_a_name_as_it_is_spelled():
+    """A file may be CALLED ~draft.wav: that is a name, not somebody's
+    home directory, and the guard must neither refuse it nor raise
+    something that is not an OSError. A leading ~ that is a home
+    directory still is one. A chain of symlinks that never ends is an
+    OSError like any other path that cannot be followed."""
+    x = _tone(440.0, 16000, 0.1)
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        top = Path(d).resolve()
+        os.chdir(top)
+        try:
+            for name in ("~draft.wav", "./~draft.wav", "~no_such_user_xyz",
+                    "sub/~take~.wav"):
+                want = top / os.path.normpath(name)
+                assert files.guard_out(name) == want, f"{name}"
+                r = files.write(name, x, 16000)
+                assert want.is_file() and r["frames"] == len(x), f"{name}"
+                assert files.read(want)[1] == 16000
+                want.unlink()
+            # the control: ~ and ~/x are the home directory, as in a shell
+            home = Path(os.path.expanduser("~")).resolve()
+            assert files.guard_out("~/zz_no_such_dir/x.wav") == \
+                home / "zz_no_such_dir" / "x.wav"
+            assert not (top / "~").exists(), "a directory called ~ was made"
+            os.symlink("b", top / "a")
+            os.symlink("a", top / "b")
+            for call in (lambda: files.guard_out("a/x.wav"),
+                    lambda: files.write(top / "a" / "x.wav", x, 16000)):
+                try:
+                    call()
+                except OSError as e:
+                    assert e.errno in (errno.ELOOP, errno.EEXIST), f"{e!r}"
+                except RuntimeError as e:
+                    raise AssertionError(f"not an OSError: {e!r}") from e
+            try:
+                files.write(top / "a" / "x.wav", x, 16000)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("wrote through a symlink loop")
+        finally:
+            os.chdir(old)
+
+
+def test_guard_knows_a_tree_by_what_it_is():
+    """The guard compares directories, not their spelling. On a volume
+    that ignores letter case a path can reach into the tree under a
+    name no comparison of strings matches, because resolving a path
+    does not fold its case. No such volume can be made here, so a
+    tree known to the guard under a second name stands in for it: the
+    path below is inside that tree and shares no prefix with its
+    name."""
+    x = _tone(440.0, 16000, 0.1)
+    with tempfile.TemporaryDirectory() as d:
+        top = Path(d).resolve()
+        tree, alias = top / "tree", top / "TREE_BY_ANOTHER_NAME"
+        (tree / "loam").mkdir(parents=True)
+        alias.symlink_to(tree, target_is_directory=True)
+        with _tree(alias):
+            assert files._trees() == (alias,), f"{files._trees()}"
+            for p in (tree / "take.wav", tree / "loam" / "take.wav",
+                    tree / "docs" / "new" / "take.wav", tree / "render",
+                    tree / "Render" / "take.wav"):
+                # negative control: by spelling the path is outside
+                assert not p.is_relative_to(alias), f"{p}"
+                try:
+                    files.write(p, x, 16000)
+                except PermissionError as e:
+                    assert "inside the work tree" in str(e), f"{e}"
+                    assert str(top) not in str(e), f"leaks a path: {e}"
+                else:
+                    raise AssertionError(f"wrote {p.relative_to(top)}")
+                assert not p.exists(), f"{p} was written"
+            assert not (tree / "docs").exists(), "a directory was made"
+            # identity: that tree's render/ is open, and so is a
+            # directory beside it that is no tree at all
+            files.write(tree / "render" / "a.wav", x, 16000)
+            files.write(top / "beside" / "a.wav", x, 16000)
+            assert (tree / "render" / "a.wav").is_file()
+        # a tree that is not on disk holds nothing
+        with _tree(top / "no_such_tree"):
+            files.write(top / "beside" / "b.wav", x, 16000)
+
+
 def test_package_exports():
     """A bare `import loam.mic` brings the three modules and the
     names the package promises, in a fresh interpreter."""
@@ -1580,8 +1908,22 @@ def test_writers_obey_the_guard():
         else:
             raise AssertionError("write() ignored the guard")
         assert not inside.parent.exists(), "a refused write made a directory"
+        # a fresh clone has no render/ yet, and git ignores that name
+        # only as a directory: a FILE called render at the top of the
+        # tree would be untracked, one `git add -A` from committed
+        assert not render.exists(), "the stand-in tree is not fresh"
+        for name in ("render", "./render", "src/../render"):
+            try:
+                files.write(Path(d) / name, x, 16000)
+            except PermissionError as e:
+                assert "inside the work tree" in str(e), f"{e}"
+                assert str(Path(d).resolve()) not in str(e), f"{e}"
+            else:
+                raise AssertionError(f"wrote a file called {name}")
+            assert not render.exists(), "a file called render was written"
         files.write(render / "deep" / "a.wav", x, 16000)
         assert (render / "deep" / "a.wav").exists(), "render/ was refused"
+        files.write(render / "render", x, 16000)        # below it: open
 
 
 def test_encode_obeys_the_guard():
@@ -1816,6 +2158,43 @@ def test_errors_from_ffmpeg_name_no_path():
                         assert needle not in text, f"call {i}: {text}"
         finally:
             os.chdir(old)
+
+
+def test_error_scrub_reads_bytes_not_text():
+    """A path need not be valid UTF-8. A binary prints its bytes as
+    they are; decoded first, they become replacement characters that
+    no spelling of the path matches, and the whole directory stays in
+    the error. No ffmpeg needed: any binary that names its argument
+    on stderr and fails will do."""
+    echo = ("import os, sys; sys.stderr.buffer.write(b'file:' + "
+            "os.fsencode(sys.argv[1]) + b': Invalid argument\\n'); "
+            "sys.exit(1)")
+    with tempfile.TemporaryDirectory() as d:
+        top = os.fsencode(Path(d).resolve())
+        plain = top + b"/private_" + MARK.encode() + b"/plain.mp3"
+        odd = top + b"/private_" + MARK.encode() + b"/caf\xe9_dir/take.mp3"
+        for raw in (plain, odd):
+            path = Path(os.fsdecode(raw))
+            # negative control: with nothing hidden the message holds
+            # the directory
+            try:
+                files._run([sys.executable, "-c", echo, str(path)])
+            except RuntimeError as e:
+                assert MARK in str(e), f"the control is clean: {e}"
+            try:
+                files._run([sys.executable, "-c", echo, str(path)],
+                        hide=(path,))
+            except RuntimeError as e:
+                text = str(e)
+            else:
+                raise AssertionError("the binary did not fail")
+            assert text.endswith("failed: input: Invalid argument"), text
+            assert MARK not in text and "_dir" not in text, text
+            assert Path(d).name not in text, text
+        # the directory alone, spelled without the file, goes too
+        got = files._scrub(b"cannot open " + os.path.dirname(odd) + b"/x",
+                (Path(os.fsdecode(odd)),))
+        assert got == "cannot open x", got
 
 
 # ---------------------------------------------------------------- runner

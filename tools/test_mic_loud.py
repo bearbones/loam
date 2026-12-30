@@ -961,13 +961,39 @@ def test_limiter_last_resort_holds_the_ceiling():
     _note("one round only: true peak, trim on the quiet part",
             f"{got:.6f}, {20 * np.log10(ratio.mean()):.4f} dB",
             "<= -1.0, one gain under 0 dB")
-    assert -1.0 - 1e-6 < got <= -1.0 + 1e-9, f"{got}"
+    # under the ceiling, not on it: the trim aims as the rounds do
+    assert -1.0 - 2e-4 < got <= -1.0, f"{got!r}"
     assert ratio.max() < 1.0 and np.ptp(ratio) < 1e-12, "not one gain"
     # the control: one round alone leaves it over
     q = loud._peak_env(x[:, None], sr, loud._factor(sr))
     aim = 10 ** (-1 / 20) * (1.0 - loud.LIMIT_UNDER)
     once = x * loud._gain(aim / np.maximum(q, aim), 48, 0)
     assert loud.true_peak_db(once, sr) > -1.0 + 1e-4
+    # a signal that spends all six rounds: a Nyquist-rate tone at
+    # 8 kHz whose sign flips every 18 samples. A trim that lands ON
+    # the ceiling reads a rounding error over it
+    # (-0.9999999999999987): the promise is "at most"
+    n = 4000
+    z = np.ones(n)
+    z[1::2] = -1.0
+    z *= np.sign(np.sin(2 * np.pi * (np.arange(n) + 0.5) / 37)) * 10 ** 0.3
+    spent = [0]
+    real = loud._peak_env
+
+    def env(*a):
+        spent[0] += 1
+        return real(*a)
+
+    loud._peak_env = env
+    try:
+        hard = loud.limit(z, 8000, -1.0, lookahead_s=0.0)
+    finally:
+        loud._peak_env = real
+    got = loud.true_peak_db(hard, 8000)
+    _note("six rounds spent, then the trim: true peak", f"{got:.6f}",
+            "<= -1.0")
+    assert spent[0] == loud.LIMIT_PASSES + 1, f"{spent[0]} measurements"
+    assert -1.0 - 2e-4 < got <= -1.0, f"{got!r}"
 
 
 def test_limiter_ceiling_is_on_its_own_meter():
@@ -1080,6 +1106,7 @@ def test_normalize_reaches_the_target_or_says_why():
             f"{rep['peak_db']:.4f}", "short of -8, peak -1.0")
     assert rep["limited_by_peak"] and rep["shortfall"] > 1.0, f"{rep}"
     assert abs(rep["peak_db"] + 1.0) < 1e-6, f"{rep}"
+    assert rep["peak_db"] <= -1.0, f"{rep['peak_db']!r}"
     assert abs(rep["achieved"] + rep["shortfall"] + 8.0) < 1e-9
     assert abs(loud.integrated(y, 48000) - rep["achieved"]) < 1e-9
     assert rep["reduction_db"] == 0.0, f"{rep}"
@@ -1118,7 +1145,98 @@ def test_normalize_reaches_the_target_or_says_why():
     naive = hot * 10 ** (-1 / 20) / np.abs(hot).max()
     assert loud.true_peak_db(naive, 48000) > 1.5
     y, rep = loud.normalize(hot, 48000, 0.0)
-    assert rep["peak_db"] <= -1.0 + 1e-6, f"{rep}"
+    assert rep["peak_db"] <= -1.0, f"{rep}"
+    # a gain held by the peak stops UNDER the ceiling. One that lands
+    # on it exactly reads a rounding error over on about half of all
+    # clips (seed 0 here: -0.9999999999999997)
+    t = np.arange(48000) / 48000
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        v = (0.1 * rng.standard_normal(48000)
+                * np.abs(np.sin(2 * np.pi * 1.3 * t))
+                + 0.05 * np.sin(2 * np.pi * 220 * t))
+        y, rep = loud.normalize(v, 48000, -3.0, mode="short")
+        assert rep["limited_by_peak"], f"{seed}: {rep}"
+        assert -1.0 - 1e-6 < rep["peak_db"] <= -1.0, \
+            f"{seed}: {rep['peak_db']!r}"
+        assert rep["peak_db"] == loud.true_peak_db(y, 48000)
+    assert loud.NORM_UNDER_DB == 1e-8
+
+
+@lru_cache(maxsize=2)
+def _quiet_take(sr: int = 48000):
+    """A quiet, clean take with long pauses: phrases of band-limited
+    noise (one at full level every 6 s, shorter ones 14 dB down
+    between) at 0.01, over room tone at -78 dBFS. K-weighted, the
+    room reads about -73 LUFS: under the absolute gate as recorded,
+    over it after 5 dB of gain."""
+    rng = np.random.default_rng(0)
+    n = 12 * sr
+    v = sosfilt(butter(2, [150, 3000], "band", fs=sr, output="sos"),
+            rng.standard_normal(n))
+    v /= np.sqrt(np.mean(v ** 2))
+    env = np.zeros(n)
+    for k in range(12):
+        a = int((k + 0.1) * sr)
+        if k % 6 == 0:
+            env[a:a + sr // 2] = 1.0
+        elif k % 2:
+            env[a:a + int(0.6 * sr)] = 10 ** (-14 / 20)
+    room = sosfilt(butter(1, 2000, fs=sr, output="sos"),
+            rng.standard_normal(n))
+    x = 0.01 * v * env + 10 ** (-78 / 20) * room / np.sqrt(np.mean(room ** 2))
+    x.setflags(write=False)
+    return x
+
+
+def test_normalize_follows_the_reading_across_the_gate():
+    """An integrated reading does not follow a gain near the absolute
+    gate: the gate stays at -70 LUFS while the take's pauses rise
+    through it, so the gain target - measured lands short. normalize
+    measures what it made and corrects."""
+    sr = 48000
+    x = _quiet_take(sr)
+    before = loud.integrated_report(x, sr)
+    plain = -23.0 - before["lufs"]
+    # negative control: the plain gain misses, with the peak ceiling
+    # nowhere near, because more blocks pass the gates after it
+    after = loud.integrated_report(files.gain_db(x, plain), sr)
+    miss = -23.0 - after["lufs"]
+    assert after["kept"] > before["kept"], f"{before} {after}"
+    assert 0.5 < miss < 1.0, f"{miss}"                             # 0.73
+    assert loud.true_peak_db(x, sr) + plain < -5.0
+    for kw in ({}, dict(limit=True)):
+        (y, rep), runs = _limiter_runs(lambda kw=kw: loud.normalize(
+                x, sr, -23.0, **kw))
+        assert abs(rep["shortfall"]) < loud.NORM_TOL, f"{kw}: {rep}"
+        assert abs(loud.integrated(y, sr) + 23.0) < loud.NORM_TOL
+        assert not rep["limited_by_peak"] and runs == 0, f"{kw}: {rep}"
+        assert abs(rep["gain_db"] - (plain + miss)) < 0.01, f"{rep}"
+        assert rep["reduction_db"] == 0.0 and rep["peak_db"] < -5.0
+        # one gain still: y is x scaled, nothing else
+        assert np.allclose(y, x * 10 ** (rep["gain_db"] / 20), rtol=1e-12,
+                atol=0.0)
+    _note("quiet take to -23: plain gain misses by, gain given, achieved",
+            f"{miss:+.3f}, {rep['gain_db'] - plain:+.3f} more, "
+            f"{rep['achieved']:.3f}", "0.73, the miss, -23 +/- 0.05")
+    # the same going down: the plain gain back to where it was
+    # overshoots by as much, and normalize does not
+    down = loud.integrated(files.gain_db(y, before["lufs"] + 23.0), sr)
+    assert abs(down - before["lufs"]) > 0.5, f"{down}"
+    z, back = loud.normalize(y, sr, before["lufs"])
+    assert abs(back["shortfall"]) < loud.NORM_TOL, f"{back}"
+    assert np.allclose(z, x, rtol=1e-9, atol=0.0)
+    # identity: where the reading does follow the gain the first gain
+    # is the only one, to the last bit
+    pink = _pink(sr, 4.0)
+    y, rep = loud.normalize(pink, sr, -30.0)
+    assert rep["gain_db"] == -30.0 - loud.integrated(pink, sr)
+    # a target under the gate has no reading to reach: the report
+    # says so, and nothing is chased
+    y, rep = loud.normalize(pink, sr, -80.0)
+    assert rep["achieved"] == float("-inf") and not rep["limited_by_peak"]
+    assert rep["shortfall"] == float("inf"), f"{rep}"
+    assert rep["gain_db"] == -80.0 - loud.integrated(pink, sr)
 
 
 def _limiter_runs(fn) -> tuple:
@@ -1305,7 +1423,29 @@ def test_phone_line_profile():
     tone24 = loud.small_speaker_loud(
             amp * np.sin(2 * np.pi * hz * np.arange(48000) / 24000), 24000)
     assert abs(tone24 - got) < 0.01, f"{tone24} {got}"
-    assert all(np.isfinite(v) for v in by_rate.values()), f"{by_rate}"
+    # (the three speech-like clips are three syntheses, each with its
+    # harmonics cut at its own Nyquist: 2.03, 1.97 and 2.16 dB)
+    _note("phone_line re mean square, speech-like at 48/44.1/24 kHz",
+            [round(v, 3) for v in by_rate.values()], "within 0.3 dB")
+    assert np.ptp(list(by_rate.values())) < 0.3, f"{by_rate}"
+    assert all(1.5 < v < 2.6 for v in by_rate.values()), f"{by_rate}"
+    # negative control: the 24 kHz tone read as if it were at 48 kHz
+    # is a 2 kHz tone to every filter, and reads 1 dB otherwise
+    wrong = loud.small_speaker_loud(
+            amp * np.sin(2 * np.pi * hz * np.arange(48000) / 24000), 48000)
+    assert abs(wrong - got) > 0.5, f"{wrong} {got}"
+    # no samples read as silence, as on every other ruler, and
+    # normalize refuses them in its own words
+    for sr in (48000, 44100):
+        assert loud.small_speaker_loud(np.zeros(0), sr) == float("-inf")
+    assert np.isnan(loud.small_speaker_loss_db(np.zeros(0), 48000,
+            "phone_line"))
+    try:
+        loud.normalize(np.zeros(0), 48000, -20.0, mode="speaker")
+    except ValueError as e:
+        assert "no speaker reading" in str(e), f"{e}"
+    else:
+        raise AssertionError("normalize levelled an empty clip")
     # a short clip is one block; stereo is refused
     assert np.isfinite(loud.small_speaker_loud(x[:480], 48000))
     try:
@@ -1355,6 +1495,39 @@ def test_phone_knock_profile():
             -np.arange(8821) / 44100 / 0.03)
     l44 = loud.small_speaker_loss_db(x44, 44100, "phone_knock")
     assert abs(l44 - lt) < 0.05, f"{l44} {lt}"
+    # nothing wraps round the end of the clip (contract 2): the
+    # speaker's ring is counted past the last sample, so silence
+    # after a sound cut tight changes nothing. Known answer: the
+    # speaker as a filter in time, a second-order Butterworth
+    # high-pass at 500 Hz, run on into two seconds of silence
+    sos = butter(2, 500.0, "high", fs=48000, output="sos")
+    cuts = {"20 ms of 100 Hz": np.cos(2 * np.pi * 100 * np.arange(960)
+                / 48000),
+            "50 ms of 60 Hz": np.cos(2 * np.pi * 60 * np.arange(2400)
+                / 48000),
+            "a 2 ms pulse": np.ones(96), "one sample": np.ones(1)}
+    seen = {}
+    for name, v in cuts.items():
+        tight = loud.small_speaker_loud(v, 48000, "phone_knock")
+        padded = loud.small_speaker_loud(np.concatenate([v,
+                np.zeros(96000)]), 48000, "phone_knock")
+        ring = sosfilt(sos, np.concatenate([v, np.zeros(96000)]))
+        want = 10 * np.log10(np.sum(ring ** 2) / 48000)
+        seen[name] = round(tight, 2)
+        assert abs(tight - padded) < 1e-6, f"{name}: {tight} {padded}"
+        # the analogue response against its bilinear copy: 0.1 dB
+        assert abs(tight - want) < 0.1, f"{name}: {tight} vs {want}"
+        # negative control: the response laid on the clip's own
+        # length is the filter run round a loop, and reads otherwise
+        spec = np.abs(np.fft.rfft(v)) ** 2
+        spec[1:len(spec) - (len(v) % 2 == 0)] *= 2.0
+        r = (np.fft.rfftfreq(len(v), 1 / 48000) / 500.0) ** 4
+        with np.errstate(divide="ignore"):
+            loop = 10 * np.log10(np.sum(spec * r / (1 + r)) / len(v) / 48000)
+        assert abs(loop - want) > 1.0, f"{name}: {loop} vs {want}"
+    _note("phone_knock, clips cut tight", seen, "the filter's ring counted")
+    assert loud.small_speaker_loud(np.zeros(0), 48000, "phone_knock") \
+        == float("-inf")
 
 
 def test_laptop_220_profile():

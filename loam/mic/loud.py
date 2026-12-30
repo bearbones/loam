@@ -114,8 +114,9 @@ TP_CHUNK = 1 << 16  # input samples oversampled at a time
 LIMIT_PASSES = 6    # limiter: most detect-and-reduce rounds (4 seen)
 LIMIT_UNDER = 1e-5  # ... each aimed this fraction under the ceiling
 LIMIT_MIN_S = 0.001     # ... and the shortest look-ahead that converges
-NORM_PASSES = 6     # normalize(limit=True): most gain-then-limit rounds
+NORM_PASSES = 6     # normalize: most gain-and-measure rounds
 NORM_TOL = 0.05     # ... the miss, in dB, at which it stops
+NORM_UNDER_DB = 1e-8    # ... a gain held by the peak aims this far under
 NORM_PUSH_DB = 3.0  # ... the most gain added to make up for the limiter
 NORM_DEEP_DB = 12.0     # ... the most the limiter is asked to take off
 NORM_KEEP = 0.25    # ... and the least of a push that must come through
@@ -506,7 +507,9 @@ def true_peak_db(x, sr: int, factor=None) -> float:
 #              `ear` entry.
 # phone_knock  for a knock or a thump. The speaker: 12 dB/octave at
 #              500 Hz, applied to the spectrum as the power response
-#              (f/500)^4 / (1 + (f/500)^4). The ruler: energy
+#              (f/500)^4 / (1 + (f/500)^4), over the clip and
+#              TAIL_S of silence after it so that the filter's ring
+#              is counted and not wrapped round. The ruler: energy
 #              referred to one second, dB re full scale.
 # laptop_220   for an effect on a laptop or a phone. The speaker: a
 #              4th-order Butterworth high-pass at 220 Hz. The ruler:
@@ -541,6 +544,8 @@ def _gated(x, sr: int, p: dict, through: bool) -> float:
     """Block-gated mean square, dB re full scale, of the ear-weighted
     signal, through the speaker or not."""
     x = _mono_only(x, "a gated speaker profile")
+    if len(x) == 0:
+        return float("-inf")    # as every other ruler reads no samples
     rate = p.get("sr") or sr
     if rate != sr:
         x = files.resample(x, sr, rate)
@@ -565,12 +570,21 @@ def _gated(x, sr: int, p: dict, through: bool) -> float:
 
 def _energy(x, sr: int, p: dict, through: bool) -> float:
     """Energy referred to 1 s, dB re full scale, with the speaker's
-    analogue power response laid on the spectrum."""
+    analogue power response laid on the spectrum.
+
+    A response laid on a spectrum is a filter run round a loop of the
+    transform's length: on the clip's own length the speaker's ring
+    would wrap from the end of the sound onto its start, and the
+    reading would move with the silence after it (a clip of one
+    sample has only a 0 Hz bin, where the response is zero). So the
+    transform is taken over the clip plus TAIL_S of silence, as
+    event_energy() appends one: the ring of a 500 Hz corner is over
+    in a few milliseconds."""
     x = _mono_only(x, "an energy speaker profile")
     if not through or len(x) == 0:
         return _db(np.sum(x * x) / sr)
     order, hz = p["hp"]
-    nfft = next_fast_len(len(x), real=True)
+    nfft = next_fast_len(len(x) + int(round(TAIL_S * sr)), real=True)
     pw = np.abs(rfft(x, nfft)) ** 2
     pw[1:len(pw) - (nfft % 2 == 0)] *= 2.0      # both halves of the spectrum
     r = (rfftfreq(nfft, 1.0 / sr) / hz) ** (2 * order)
@@ -672,10 +686,12 @@ def _limiter(x, sr: int, ceiling_dbtp: float, lookahead_s: float,
     else:
         # the last resort, for a signal the rounds did not settle:
         # what is left over is taken off the whole clip, so the
-        # ceiling holds whatever else
+        # ceiling holds whatever else. It aims under the ceiling as
+        # the rounds do: a gain that lands on it exactly can read a
+        # rounding error over
         top = _peak_env(y, sr, factor).max()
         if top > c:
-            y *= c / top
+            y *= c * (1.0 - LIMIT_UNDER) / top
     return y.reshape(np.shape(x))
 
 
@@ -733,8 +749,13 @@ def limit(x, sr: int, ceiling_dbtp: float = -1.0,
 
     Should LIMIT_PASSES rounds (6; no signal tried has needed more
     than 4) leave something over, it is taken off the whole clip by
-    one gain: the ceiling is the promise kept, and that is the one
-    case in which samples far from an over move."""
+    one gain, aimed 0.0001 dB under the ceiling like the rounds: the
+    ceiling is the promise kept, and that is the one case in which
+    samples far from an over move.
+
+    The promise is about these float samples. Rounding them to PCM
+    moves the true peak by a fraction of a step either way (16 bits:
+    up to 0.0003 dB at -1 dBTP), which rulers.flags() allows for."""
     return _limiter(x, sr, ceiling_dbtp, lookahead_s, hold_s)
 
 
@@ -751,10 +772,50 @@ def _measure(x, sr: int, mode: str, mono_as: str, profile) -> float:
             f"{mode!r}")
 
 
+def _reach(x, sr: int, target: float, measured: float, mode: str,
+        mono_as: str, profile) -> tuple:
+    """The one gain that brings x to target on the ruler, with no
+    ceiling in the way -> (gain in dB, x under that gain, its
+    reading).
+
+    target - measured is that gain wherever the reading follows a
+    gain, and it is tried first. An integrated reading does not
+    follow one near the absolute gate: the gate stands at -70 LUFS
+    whatever the gain, so levelling a quiet take up lifts its pauses
+    over it; they enter the mean the relative gate hangs from, that
+    gate drops, quieter blocks count, and the reading lands under
+    the target (a take at -42 LUFS over a room at -78 dBFS, asked
+    for -23, reads -23.73). Levelling down does the reverse. So the
+    result is measured and the gain moved by the miss, again, until
+    the reading is within NORM_TOL of the target or NORM_PASSES
+    rounds are spent. Each round can only move the gain the same
+    way (more gain never takes a block back out of the reading), so
+    the rounds do not hunt; the closest one is returned, and what is
+    left of the miss is the report's shortfall."""
+    gain = target - measured
+    best = None
+    for _ in range(NORM_PASSES):
+        y = files.gain_db(x, gain)
+        got = _measure(y, sr, mode, mono_as, profile)
+        miss = target - got
+        if best is None or abs(miss) < abs(best[0]):
+            best = (miss, gain, y, got)
+        if not np.isfinite(miss) or abs(miss) < NORM_TOL:
+            break
+        gain += miss
+    return best[1:]
+
+
 def normalize(x, sr: int, target: float, peak_db: float = -1.0,
         mode: str = "integrated", limit: bool = False,
         mono_as: str = "dual", profile="phone_line"):
     """Move a sound to a loudness target by one gain -> (y, report).
+
+    The gain is target - measured wherever the reading follows a
+    gain. An "integrated" reading does not when the gain carries
+    the take's pauses across the -70 LUFS gate, so the result is
+    measured and the gain corrected until it reads within 0.05 dB of
+    the target (_reach); a miss that is left is in the report.
 
     target   the reading wanted, in the units of the mode.
     mode     which ruler: "integrated" (LUFS; lines, beds, anything
@@ -775,9 +836,10 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
     limiter, and everything in the clip rises by it: the pauses and
     the noise floor as well as the peaks the limiter then turns
     down. So the gain is bounded four ways.
-    - It never exceeds (target - measured) + 3 dB (NORM_PUSH_DB):
-      that much is added to make up what the limiter takes back,
-      and no more.
+    - It never exceeds the gain that reaches the target with no
+      ceiling (target - measured, unless the gate moved it) by more
+      than 3 dB (NORM_PUSH_DB): that much is added to make up what
+      the limiter takes back, and no more.
     - It never asks the limiter for more than 12 dB (NORM_DEEP_DB)
       off the highest peak. By then the limiter is no longer
       catching peaks, it is flattening the sound: on the controls
@@ -802,12 +864,17 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
                        how far the floor and the pauses moved
       peak_db          true peak of y, dBTP
       limited_by_peak  the ceiling got in the way (gain held back, or
-                       the limiter worked)
+                       the limiter worked). A gain held back stops
+                       1e-8 dB under the ceiling, so peak_db never
+                       reads over it
       reduction_db     the most the limiter turned any sample down,
                        dB (0.0 when it did not run): how much crest
                        was given up
       shortfall        target - achieved, dB: 0 when the target was
-                       met, positive when y is quieter than asked
+                       met, positive when y is quieter than asked.
+                       With limited_by_peak False it is what no one
+                       gain could close: the reading steps as blocks
+                       cross the gate
       short            the clip is under 3 s
 
     A sound with no reading (silence, or under 400 ms in "integrated"
@@ -822,11 +889,16 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
                 f"no {mode} reading for this clip ({measured}): it is "
                 "silent or too short for the ruler; try mode=\"short\"")
     peak = true_peak_db(x, sr)
-    gain = target - measured
-    held = peak + gain > peak_db
+    gain, y, achieved = _reach(x, sr, target, measured, mode, mono_as,
+            profile)
+    # the ceiling is aimed just under, never landed on: a product
+    # that lands on it exactly can read a rounding error over
+    room = peak_db - NORM_UNDER_DB - peak
+    held = gain > room
     if held and not limit:
-        gain = peak_db - peak
-    y = files.gain_db(x, gain)
+        gain = room
+        y = files.gain_db(x, gain)
+        achieved = _measure(y, sr, mode, mono_as, profile)
     if held and limit:
         top = min(gain + NORM_PUSH_DB, peak_db - peak + NORM_DEEP_DB)
         gain = min(gain, top)
@@ -846,7 +918,7 @@ def normalize(x, sr: int, target: float, peak_db: float = -1.0,
             last = (gain, got)
             gain = min(top, gain + miss / min(1.0, kept))
         _, gain, y = best
-    achieved = _measure(y, sr, mode, mono_as, profile)
+        achieved = _measure(y, sr, mode, mono_as, profile)
     cut = 0.0
     if held and limit:
         ref = np.abs(np.asarray(x, dtype=np.float64)) * 10.0 ** (gain / 20.0)

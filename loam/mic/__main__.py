@@ -15,11 +15,12 @@ What is printed on stdout names a take by its sha12, the twelve hex
 digits of its decoded samples, and by nothing else: a table or a
 JSON report pasted into a note or redirected into a file says what
 was measured and not what the file was called or where it lives.
-Rows come in the order the files were given. --names adds the last
-part of each path as it was typed, for a terminal nobody is copying
-from. Errors go to stderr and name the file that way always (a file
-that cannot be read has no sha12); no stream ever holds a
-directory.
+Rows come in the order the files were given. --names labels by the
+last part of each path as it was typed, for a terminal nobody is
+copying from: in place of the sha12 in a table or a text report,
+beside it in JSON. Errors go to stderr and name the file that way
+always (a file that cannot be read has no sha12); no stream ever
+holds a directory.
 
 level never writes over its own source, and writes over another
 existing file only with --force.
@@ -28,7 +29,9 @@ Exit status: 0 done; 1 a file could not be read, measured or
 written (the others are still done); 2 the command line was wrong;
 3 level wrote its file but the target was not reached: the peak
 ceiling held the gain back, or with --limit the limiter could not
-make up the difference within its bounds.
+make up the difference within its bounds, or (the ceiling not in
+the way) the reading did not follow the gain. The message says
+which.
 """
 
 import argparse
@@ -64,8 +67,27 @@ _COLS = (
 
 
 def _label(arg: str) -> str:
-    """The name a file goes by in anything printed."""
-    return os.path.basename(os.path.normpath(arg)) or arg
+    """The name a file goes by in anything printed: the last part of
+    its path, with any byte that is not UTF-8 shown as a replacement
+    character (such a name reaches Python as a lone surrogate, which
+    no stream can print)."""
+    name = os.path.basename(os.path.normpath(arg)) or arg
+    return os.fsencode(name).decode("utf-8", "replace")
+
+
+def _spellings(arg: str) -> list:
+    """The ways a message may spell the path of arg, longest first:
+    resolved, absolute, and as typed. Nothing here may raise: this
+    runs while an error is being reported, and a name the resolver
+    cannot follow (a symlink loop, on Python up to 3.12) is simply
+    not spelled that way."""
+    full = Path(os.path.expanduser(arg))
+    out = [full.absolute(), Path(arg)]
+    try:
+        out.insert(0, full.resolve())
+    except (OSError, RuntimeError):
+        pass
+    return out
 
 
 def _why(e: Exception, arg: str) -> str:
@@ -83,8 +105,7 @@ def _why(e: Exception, arg: str) -> str:
                 "outside the tree")
     else:
         text = str(e) or type(e).__name__
-    full = Path(arg).expanduser()
-    for path in (full.resolve(), full.absolute(), Path(arg)):
+    for path in _spellings(arg):
         text = text.replace(str(path), _label(arg))
         text = text.replace(str(path.parent) + os.sep, "")
     return " ".join(text.split())
@@ -233,7 +254,14 @@ def _level(args) -> int:
             print("  under 3 s: an integrated reading is rough here; "
                     "--mode short is the better ruler")
     if missed:
-        if args.limit:
+        if not rep["limited_by_peak"]:
+            # the ceiling was never in the way, so neither message
+            # about it is true
+            why = "the reading did not follow the gain"
+            if args.mode == "integrated":
+                why += (": blocks of the take cross the -70 LUFS gate "
+                        "as the gain moves (--mode short has no gate)")
+        elif args.limit:
             why = ("the limiter could not make up the difference within "
                     f"its bounds (gain {rep['gain_db']:+.2f} dB, "
                     f"{rep['reduction_db']:.2f} dB taken off the peaks)")
@@ -301,8 +329,8 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--json", action="store_true",
             help="the report as JSON instead of text")
     b.add_argument("--names", action="store_true",
-            help="name the two files in the report instead of only "
-            "their sha12")
+            help="name the two files in the report instead of by "
+            "sha12 (JSON holds both)")
     b.add_argument("--mono-as", **mono)
     b.set_defaults(run=_level)
     return p

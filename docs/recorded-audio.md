@@ -102,7 +102,6 @@ The wing follows loam's existing rules with these differences.
 | --- | --- | --- |
 | 0 | numpy, scipy, the standard library | anywhere under `loam/`; everything in `loam.mic` |
 | 0, optional binary | `ffmpeg` (and `ffprobe` beside it) | called as a subprocess by `loam.mic.files`; absent, the functions that need it raise `MissingBackend` |
-| 1, optional | pyworld 0.3.5 (installed with `setuptools<81`) | optional, first used by the voice-analysis stage; nothing in this stage imports it: no module under `loam/mic/`, no test and no command on this page |
 | out of tree | model-based or GPL packages (parselmouth, torch, onnxruntime) | never under `loam/`; only in out-of-process scripts under `tools/` or `experiments/` |
 
 What works without ffmpeg: reading and writing PCM and float WAV (with
@@ -113,18 +112,27 @@ container, `encode`, `probe` on non-WAV files, and the AAC stage of
 `phone_channel` (measured: `test_missing_backend_is_named`,
 `test_read_options_need_no_backend`).
 `files.need("ffmpeg", encoder)` returns the binary's path or raises
-`MissingBackend`.
+`MissingBackend`, also when the binary is there and its build lacks the
+encoder (measured: `test_need_checks_the_encoder_too`).
 
 ## Privacy
 
-Recordings are often private; the repository is public. The wing uses five
+Recordings are often private; the repository is public. The wing uses six
 mechanisms.
 
 - **Path guard.** Every writer (`write`, `encode`, the `level` command) calls
   `files.guard_out(path)` first. It resolves the path (symlinks and `..`
   included) and raises `PermissionError` when the result is inside a work
-  tree of the loam repository and not under that tree's `render/`, the
-  directory git ignores. Every work tree counts: the one the code runs from,
+  tree of the loam repository and not a file below that tree's `render/`,
+  the directory git ignores. `render` itself is refused: the ignore rule
+  matches a directory of that name, so in a fresh clone a file called
+  `render` would be untracked. A tree holds a path when it is one of the
+  path's own directories, compared by device and inode as well as by name,
+  so a spelling that differs only in letter case, on a volume that ignores
+  case, is still inside; the name `render` is compared as the ignore rule
+  spells it. A leading `~` or `~user` is a home directory, as in a shell; a
+  name that only begins with a tilde (`~draft.wav`) is a file's name. Every
+  work tree counts: the one the code runs from,
   the checkout a linked worktree belongs to, and every other worktree git
   lists for that checkout, wherever it lies on disk. Where trees nest, the
   innermost one holding the path decides, and only its own `render/` is open.
@@ -132,6 +140,8 @@ mechanisms.
   `test_guard_covers_the_checkout_a_worktree_belongs_to`,
   `test_guard_covers_every_worktree_of_the_repository`,
   `test_writers_obey_the_guard`, `test_encode_obeys_the_guard`,
+  `test_guard_takes_a_name_as_it_is_spelled`,
+  `test_guard_knows_a_tree_by_what_it_is`,
   `test_cli_level_refuses_a_path_inside_the_tree`).
 - **Writes land whole and on a new file.** `write` and `encode` write to a
   temporary sibling and rename it over the target. A reader never sees half a
@@ -162,21 +172,31 @@ mechanisms.
   Whatever ffmpeg writes, it reads from a temporary file with a neutral
   name. A read has to name the source file to ffmpeg; when ffmpeg fails,
   its message has that path replaced by `input` and the directory removed
-  before the error is raised. Report dictionaries (`write`, `encode`,
+  before the error is raised. The message is searched as bytes, so a path
+  that is not valid UTF-8 is found as well. Report dictionaries (`write`,
+  `encode`,
   `card`, `info`) hold no path (measured: `test_privacy_wav_artefacts`,
   `test_privacy_encoded_artefacts`, `test_every_ffmpeg_call_strips_metadata`,
   `test_ffmpeg_writes_no_report_file`,
-  `test_errors_from_ffmpeg_name_no_path`, `test_encode_writes_no_tags`,
+  `test_errors_from_ffmpeg_name_no_path`,
+  `test_error_scrub_reads_bytes_not_text`, `test_encode_writes_no_tags`,
   `test_info_reads_a_file_and_keeps_its_name_out`).
+- **One file in, one file read.** `read` and `probe` refuse a playlist or a
+  script (HLS, DASH, ffconcat and their kin, under any extension), which
+  ffmpeg would follow to other files on the machine and decode in place of
+  the one it was given (measured: `test_read_refuses_a_playlist`).
 - **Sources are named by content.** `sha12(x)` is twelve hex digits of the
   SHA-256 of the decoded samples; `info` and `write` return it. The command
   line labels every row and report on standard output with it, and prints a
   file name there only with `--names`. Error messages go to standard error
   and name the file by the last component of its path (a file that cannot
-  be read has no `sha12`); no stream holds a directory (measured:
+  be read has no `sha12`); no stream holds a directory. A name that is not
+  valid UTF-8 is printed with a replacement character for each such byte
+  (measured:
   `test_cli_info_prints_an_aligned_table_and_no_name`,
   `test_cli_info_json_is_strict_and_complete`,
-  `test_cli_errors_carry_no_directory`).
+  `test_cli_errors_carry_no_directory`,
+  `test_cli_reports_an_error_whatever_the_file_is_called`).
 
 Working on a private recording:
 
@@ -234,16 +254,16 @@ the division to apply, because read as it stands such a buffer would measure
 
 | Function | Returns | Notes |
 | --- | --- | --- |
-| `read(path, to_sr=None, mono=False)` | `(x, sr)` | PCM 8/16/24/32-bit, float 32/64 and `WAVE_FORMAT_EXTENSIBLE` WAV with any channel count are parsed in numpy, little-endian (`RIFF`) or big-endian (`RIFX`). The sample width comes from the stated bits per sample; the block alignment is believed only for an extensible container wider than its samples. A `data` chunk of size 0 is empty when a well-formed chain of chunks follows it and a streamed file otherwise. Anything else goes through ffmpeg as raw float32 with every channel kept at the file's own rate. A header that states a rate outside 1 kHz to 768 kHz raises `ValueError`. `to_sr` resamples with `resample`; `mono=True` is `to_mono(x, "mean")`. |
-| `probe(path)` | `dict(codec, sr, channels, bits, frames, lossy)` | Header only. `codec` uses ffmpeg's names (`pcm_s16le`, `pcm_f32le`, `mp3`, `vorbis`, `aac`, `flac`; `pcm_s16be` and its kin for `RIFX`). `bits` and `frames` are `None` for non-WAV files. `lossy` is true for any codec that is not PCM or a lossless packer. |
-| `write(path, x, sr, bits=16, dither=False, over="raise", seed=0)` | `dict(peak, frames, sr, channels, bits, clipped, sha12)` | Mono or stereo WAV; 16 or 24-bit PCM, or 32-bit float. The dict describes the file as stored: `sha12` equals `sha12(read(path)[0])`. `dither=True` adds seeded TPDF noise of one step either way before rounding. `over`: `"raise"` refuses samples beyond 1.0, `"limit"` hard-clips them, `"allow"` keeps them in float and saturates in PCM. Creates parent directories; the file appears whole, by a rename (see Privacy). |
+| `read(path, to_sr=None, mono=False)` | `(x, sr)` | PCM 8/16/24/32-bit, float 32/64 and `WAVE_FORMAT_EXTENSIBLE` WAV with any channel count are parsed in numpy, little-endian (`RIFF`) or big-endian (`RIFX`). The sample width comes from the stated bits per sample; the block alignment is believed only for an extensible container wider than its samples. A `data` chunk of size 0 is empty when a well-formed chain of chunks follows it and a streamed file otherwise. Anything else goes through ffmpeg as raw float32 with every channel kept at the file's own rate. A header that states a rate outside 1 kHz to 768 kHz raises `ValueError`, and so does a playlist or script that names other files (see Privacy). `to_sr` resamples with `resample`; `mono=True` is `to_mono(x, "mean")`. |
+| `probe(path)` | `dict(codec, sr, channels, bits, frames, lossy)` | Header only. `codec` uses ffmpeg's names (`pcm_s16le`, `pcm_f32le`, `mp3`, `vorbis`, `aac`, `flac`; `pcm_s16be` and its kin for `RIFX`). `bits` and `frames` are `None` for non-WAV files. `lossy` is true for any codec that is not PCM or a lossless packer. Refuses what `read` refuses. |
+| `write(path, x, sr, bits=16, dither=False, over="raise", seed=0)` | `dict(peak, frames, sr, channels, bits, clipped, sha12)` | Mono or stereo WAV; 16 or 24-bit PCM, or 32-bit float, at a rate from 1 kHz to 768 kHz (the span `read` accepts; any other raises `ValueError`). The dict describes the file as stored: `sha12` equals `sha12(read(path)[0])`. `dither=True` adds seeded TPDF noise of one step either way before rounding. `over`: `"raise"` refuses samples beyond 1.0, `"limit"` hard-clips them, `"allow"` keeps them in float and saturates in PCM. Creates parent directories; the file appears whole, by a rename (see Privacy). |
 | `resample(x, sr, to_sr)` | array | Exact rational ratio, zero phase. Length `ceil(n * to_sr / sr)`. The same rate returns a copy. Non-integer rates raise, and so does a ratio whose reduced form has a term above 16 384 (48 000 → 44 101). |
 | `warp(x, sr, ratio_curve, taps=32)` | array | Varispeed. `ratio_curve` is one speed or a non-empty 1-D array of speeds spread evenly over the output and joined by straight lines. Speed 1.5 plays a 1 kHz tone at 1.5 kHz in two thirds of the time. Length `ceil(n / mean speed)`. |
 | `to_mono(x, how="mean")` | `(n,)` | `"mean"`, `"left"`, `"right"`, or `"mid"` ((L + R) / 2 of the first two channels). No make-up gain. |
 | `gain_db(x, db)` | array | Scales by `10 ** (db / 20)`. |
 | `condition(x, sr, dc=True, trim_db=None, pad_s=0.0, fade_in_s=0.003, fade_out_s=0.01)` | array | In order: subtract each channel's offset (the Hann-weighted mean over the whole input, the estimate `rulers.dc_offset` reads); trim to the first and last sample within `trim_db` (negative dB) of the peak; raised-cosine fades (first and last sample exactly 0.0); pad both ends with `pad_s` of silence. Length: trimmed length plus two pads. |
-| `encode(path_out, x, sr, codec="mp3", kbit=None, to_sr=None, over="raise")` | `dict(secs, bytes, codec, kbit, sr, delay_s, frames, sha12)` | mp3 (libmp3lame) or Ogg Vorbis (`codec="vorbis"`) through a temporary file. `secs` is the duration of the source, `len(x) / sr`. `delay_s` is measured by decoding the file just written. `kbit=None` picks 96 kbit/s per channel for mp3 and 80 for Vorbis. `to_sr` resamples with `resample`; ffmpeg is never asked to. An mp3 at a rate other than 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz raises. |
-| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length. Any stage may be `None`. Intended for building test controls that resemble a phone recording. |
+| `encode(path_out, x, sr, codec="mp3", kbit=None, to_sr=None, over="raise")` | `dict(secs, bytes, codec, kbit, sr, delay_s, frames, sha12)` | mp3 (libmp3lame) or Ogg Vorbis (`codec="vorbis"`) through a temporary file. `secs` is the duration of the source, `len(x) / sr`. `delay_s` is measured by decoding the file just written. `kbit` is the bitrate of the whole file in kbit/s; `None` picks 96 per channel for mp3 and, for Vorbis, 80 per channel from 16 kHz up and 40 below. An mp3 states one of fourteen bitrates set by its rate (8 to 64 kbit/s at 8 to 12 kHz, 8 to 160 at 16 to 24 kHz, 32 to 320 from 32 kHz): a request is moved to the nearest of them and the report's `kbit` is the one the file holds. A Vorbis target libvorbis does not take at that rate raises `ValueError`. `to_sr` resamples with `resample`; ffmpeg is never asked to. An mp3 at a rate other than 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz raises. |
+| `phone_channel(x, sr, hp_hz=120.0, lp_hz=7200.0, aac_kbps=48)` | `(n,)` | Mono only. Zero-phase Butterworth high-pass and low-pass, then an AAC round trip, time-aligned with the input; same rate, same length, for a clip of any length. Any stage may be `None`. Intended for building test controls that resemble a phone recording. |
 | `sha12(x)` | `str` | 12 hex digits of SHA-256 over the channel count and the samples as little-endian float64. `(n,)` and `(n, 1)` hash alike; `-0.0` hashes as `0.0`. |
 | `guard_out(path)` | `Path` | The resolved path, or `PermissionError` (see Privacy). Creates nothing. |
 | `need(tool="ffmpeg", encoder=None)` | `str` | Path of the binary, or `MissingBackend`; with `encoder`, also checks that the build offers it. |
@@ -277,7 +297,7 @@ lower, which is the standard's reading of a one-channel programme. Stereo is
 | `small_speaker_loud(x, sr, profile="phone_line", mono_as="dual")` | dB | Loudness through a model of a small speaker. `profile` is a name in `PROFILES` or a dict in the same form. |
 | `small_speaker_loss_db(x, sr, profile="laptop_220", mono_as="dual")` | dB | The profile's reading through its speaker minus the same ruler without it. Negative means fainter; `NaN` for silence. |
 | `limit(x, sr, ceiling_dbtp=-1.0, lookahead_s=0.005, hold_s=0.01)` | array | Look-ahead true-peak limiter. Same shape and length, no delay. A look-ahead under 1 ms is taken as 1 ms. |
-| `normalize(x, sr, target, peak_db=-1.0, mode="integrated", limit=False, mono_as="dual", profile="phone_line")` | `(y, report)` | One gain to reach `target` on the ruler named by `mode` (`"integrated"`, `"short"`, `"speaker"`). Without `limit`, the gain stops at the true-peak ceiling and the report states the shortfall. With `limit=True` the gain is followed by `limit()` and raised to make up what the limiter took back, within bounds (see its entry below). `report = dict(mode, target, measured, gain_db, achieved, peak_db, limited_by_peak, reduction_db, shortfall, short)`; `shortfall` is `target - achieved`. `short` is true for a clip under 3 s, in every mode: under that length an `"integrated"` reading rests on few blocks and `"short"` is the better ruler. Raises when the clip has no reading in that mode or the target is not a finite number. |
+| `normalize(x, sr, target, peak_db=-1.0, mode="integrated", limit=False, mono_as="dual", profile="phone_line")` | `(y, report)` | One gain to reach `target` on the ruler named by `mode` (`"integrated"`, `"short"`, `"speaker"`). The gain is checked on the ruler and corrected (at most six rounds) where the reading does not move by the gain given. Without `limit`, the gain stops at the true-peak ceiling and the report states the shortfall. With `limit=True` the gain is followed by `limit()` and raised to make up what the limiter took back, within bounds (see its entry below). `report = dict(mode, target, measured, gain_db, achieved, peak_db, limited_by_peak, reduction_db, shortfall, short)`; `shortfall` is `target - achieved`. `short` is true for a clip under 3 s, in every mode: under that length an `"integrated"` reading rests on few blocks and `"short"` is the better ruler. Raises when the clip has no reading in that mode or the target is not a finite number. |
 
 `PROFILES` holds three small-speaker measures. They do not share a scale.
 Each entry is a dict; `phone_line` in full:
@@ -289,7 +309,8 @@ Each entry is a dict; `phone_line` in full:
 - `measure` picks the ruler: `"gated"`, `"energy"` or `"momentary"`.
 - `hp` and `lp` are the speaker's Butterworth high-pass and low-pass as
   `(order, corner in Hz)`. `"energy"` applies `hp` to the spectrum as that
-  filter's power response; `lp`, `sr`, `ear`, `block_s`, `hop_s` and `gate`
+  filter's power response, over the clip and 0.1 s of silence after it;
+  `lp`, `sr`, `ear`, `block_s`, `hop_s` and `gate`
   are read by `"gated"` only.
 - `sr` is the rate the measure is computed at; a clip at another rate is
   resampled to it.
@@ -307,7 +328,7 @@ Each entry is a dict; `phone_line` in full:
 | Name | Speaker model | Ruler | Unit | `limit_db` |
 | --- | --- | --- | --- | --- |
 | `phone_line` | 4th-order Butterworth high-pass at 400 Hz, first-order low-pass at 9 kHz; mono only; computed at 48 kHz | signal plus 0.55 of a copy high-passed at 1.5 kHz (first order), mean square over 100 ms blocks every 25 ms, blocks under 10 % of the mean of all blocks dropped | dB re full scale | none |
-| `phone_knock` | power response `(f/500)^4 / (1 + (f/500)^4)` applied to the spectrum; mono only | energy referred to one second | dB re full scale | -7 |
+| `phone_knock` | power response `(f/500)^4 / (1 + (f/500)^4)` applied to the spectrum of the clip and 0.1 s of silence after it; mono only | energy referred to one second | dB re full scale | -7 |
 | `laptop_220` | 4th-order Butterworth high-pass at 220 Hz | `momentary_max` | LUFS | -9 |
 
 ### `loam.mic.rulers`
@@ -319,19 +340,19 @@ power.
 
 | Function | Returns | Notes |
 | --- | --- | --- |
-| `clipped_runs(x, sr, min_run=3, tol=None)` | int array `(k, 2)` | `(start, length)` in samples of each flat-topped run, in time order. `min_run` is the shortest run counted, in samples. `tol` is how far under the channel's largest sample a sample may sit and still belong to a plateau, as a linear amplitude; `None` runs the two built-in searches (within two quantisation steps of the top, for dithered files, and exactly at it). `sr` is validated and otherwise unused. |
+| `clipped_runs(x, sr, min_run=3, tol=None)` | int array `(k, 2)` | `(start, length)` in samples of each flat-topped run, in time order. `min_run` is the shortest run counted, in samples. `tol` is how far under the channel's largest sample a sample may sit and still belong to a plateau, as a linear amplitude; `None` runs the two built-in searches (within two quantisation steps of the top, for dithered files, and exactly at it); in the first, a run whose samples all move the same way is a slope and is left out. `sr` is validated and otherwise unused. |
 | `dc_offset(x)` | signed linear amplitude | Hann-weighted mean; the channel with the largest offset. |
 | `noise_floor_db(x, sr, block_s=0.02, pct=10.0)` | dBFS (RMS) | The `pct`-th percentile of block power, taken about the offset of the quiet blocks themselves, all-zero blocks excluded. `NaN` under one block; `-inf` for digital silence. |
 | `bandwidth_hz(x, sr, drop_db=35.0)` | Hz | Upper edge of the occupied band, lone tones left out. `NaN` for silence or under 16 samples. |
 | `highpass_corner_hz(x, sr, drop_db=35.0)` | Hz | Lower edge of the occupied band, lone tones left out. |
 | `spur_hz(x, sr, drop_db=35.0)` | Hz | Frequency of the strongest lone tone outside the occupied band; `NaN` when there is none. |
 | `card(x, sr, mono_as="dual")` | dict of `int`/`float` | `sr, channels, secs, peak_db, true_peak_db, lufs, short_lufs, crest_db, centroid_hz, bandwidth_hz, highpass_hz, spur_hz, floor_db, dc, clipped_runs, clipped_samples`. Raises on an empty clip. |
-| `dc_limit_db(card)` | dBFS | The offset past which `flags` warns for this card: -50, or higher for a clip too short and loud for -50 to mean anything. |
-| `flags(card, lossy=False)` | list of `str` | Warnings, each prefixed `flat tops:`, `peak:`, `band:`, `spur:`, `floor:`, `offset:` or `lossy:`. |
+| `dc_limit_db(c)` | dBFS | `c` is a card. The offset past which `flags` warns for it: -50, or higher for a clip too short and loud for -50 to mean anything. |
+| `flags(c, lossy=False)` | list of `str` | `c` is a card. Warnings, each prefixed `flat tops:`, `peak:`, `band:`, `spur:`, `floor:`, `offset:` or `lossy:`. |
 | `info(path, mono_as="dual")` | dict | `codec, bits, lossy, frames, sha12`, every `card` entry, and `warnings`. Holds no path. |
 
-Intake limits used by `flags`: any clipped run; true peak above -1 dBTP;
-occupied band ending under 12 kHz; a lone tone outside the band; noise floor
+Intake limits used by `flags`: any clipped run; true peak more than 0.01 dB
+above -1 dBTP; occupied band ending under 12 kHz; a lone tone outside the band; noise floor
 above -60 dBFS, unless that floor is within 20 dB of the loudest 125 ms, in
 which case no pause was found and nothing is said; offset beyond
 `dc_limit_db` (-50 dBFS for a second of ordinary sound); a lossy codec named
@@ -351,15 +372,20 @@ files were given, then a line of units and the warnings. Rows are labelled
 by `sha12`; `--names` labels them by file name instead. `level` runs
 `loud.normalize` and writes a WAV at the source's depth (16 or 24-bit PCM in
 either byte order, 32-bit float), or 24-bit for any other source; its report
-names the source and the result by `sha12` (`source`, `sha12`), and with
-`--names` by file name as well. `level` never writes over its own source and
+names the source and the result by `sha12` (`source`, `sha12`). With
+`--names` the text report names the two files in place of those, and the
+JSON report holds the names (`file`, `out`) beside them. `level` never
+writes over its own source and
 replaces another existing file only with `--force`. `--json` prints strict
 JSON with `NaN` and infinities as `null`. Exit status: 0 done; 1 a file
 could not be read, measured or written (the other files are still
 processed); 2 usage error; 3 `level` wrote its file but the result is more
-than 0.1 dB short of the target, and the message says whether the peak
-ceiling held the gain back or the limiter could not make up the difference
+than 0.1 dB short of the target, and the message says which of three
+things happened: the peak ceiling held the gain back, the limiter could not
+make up the difference, or, with the ceiling not in the way, the reading
+did not follow the gain (a target under the -70 LUFS gate)
 (measured: `test_cli_level_reaches_the_target_or_says_it_did_not`,
+`test_cli_level_says_what_held_it_when_it_was_not_the_peak`,
 `test_cli_level_keeps_the_sources_depth`,
 `test_cli_level_modes_and_refusals`,
 `test_cli_goes_on_after_a_file_it_cannot_take`).
@@ -390,13 +416,13 @@ conditions under which the reading means what its name says.
 | Capability | Known answer | Negative control | Identity |
 | --- | --- | --- | --- |
 | WAV read | Hand-built files of each sample format decode to the stated values, big-endian `RIFX` included; agreement with the standard library's `wave` module in both directions at 16 bits; a 16-bit file whose header states a wrong block alignment still reads as 16-bit (`test_read_pcm_known_values`, `test_read_float_known_values`, `test_read_big_endian_rifx`, `test_read_takes_the_width_from_the_bits`, `test_read_agrees_with_stdlib_wave`) | Files without a `fmt ` or `data` chunk, and headers stating a rate under 1 kHz or over 768 kHz, are refused; `RIFX` samples read as little-endian are not the samples written (`test_read_refuses_broken_wave`, `test_read_refuses_an_absurd_rate`) | Odd-sized and unknown chunks, and streamed sizes of 0 or 0xFFFFFFFF, change nothing; an empty `data` chunk before a `LIST` chunk reads as no samples, not as that chunk's bytes (`test_read_survives_odd_and_unknown_chunks`, `test_read_streamed_sizes`, `test_read_an_empty_data_chunk_is_empty`) |
-| WAV write | Error at most half a step at 16 and 24 bits, 6e-8 in float32; every header field states the file (`test_write_read_round_trip`, `test_write_headers_state_the_frames`) | 16 bits cannot meet the 24-bit bound (same test); over-range raises (`test_write_over_range`) | Read then write at the same depth is byte-identical; the same dither seed gives the same bytes (`test_write_identity_and_determinism`) |
+| WAV write | Error at most half a step at 16 and 24 bits, 6e-8 in float32; every header field states the file; rates of 1 kHz and 768 kHz are written and read back (`test_write_read_round_trip`, `test_write_headers_state_the_frames`, `test_write_takes_the_rates_read_takes`) | 16 bits cannot meet the 24-bit bound (same test); over-range raises (`test_write_over_range`); a rate of 999 Hz or 768 001 Hz, whose header `read` would refuse, raises | Read then write at the same depth is byte-identical; the same dither seed gives the same bytes (`test_write_identity_and_determinism`) |
 | Dither | A constant of 0.3 step survives as a mean of 0.3 ± 0.02 step; error power 0.235 to 0.265 step² at two levels | Without dither the same constant is stored as zeros | (`test_dither_carries_what_rounding_drops`) |
 | `resample` | A 1 kHz tone keeps its level within 0.001 dB with residual under -100 dB; an impulse at sample 480 of 48 kHz lands at 441 of 44.1 kHz (`test_resample_keeps_tone_time_and_shape`) | scipy's default filter: round trip nulls only to -53.8 dB and leaves the 13 kHz fold at -18.5 dB (`test_resample_round_trip_null`, `test_resample_rejects_the_fold`) | The same rate returns equal samples; 48 → 44.1 → 48 kHz nulls to -147.3 dB under 18 kHz |
 | `warp` | 1 kHz at speed 1.5 reads 1.5 kHz at +0.00012 dB, everything else -104.2 dB down, length 32 000 (`test_warp_known_pitch_and_length`) | A linear-interpolating read head folds at 0.0 dB and images at -15.3 dB where the sinc gives -102.9 and -104.3 dB (`test_warp_does_not_fold_or_image`) | Speed 1.0 returns the input sample for sample, because every whole step of the kernel table but the centre is exactly zero, where `np.sinc` of a whole number is about 4e-17; a speed of 1 + 1e-9 does not (`test_warp_identity`) |
 | `condition` | An offset of 0.1 under noise is read and removed as one constant; fades have the stated shape and exact zero ends (`test_condition_identity_and_dc`, `test_condition_fades_trim_and_pad`) | A plain mean reads a clean 50 Hz tone cut mid-cycle as an offset at -37.9 dBFS; the Hann mean reads -81.7 dBFS (`test_condition_adds_no_offset_to_a_cut_tone`) | `dc=False` with no fades returns equal samples |
-| `encode` | mp3 at 96 kbit/s and Vorbis at 80 kbit/s decode with correlation 0.9941 and 0.9909 against the source; `secs` equals `len(x) / sr` (`test_encode_mp3_and_vorbis`) | An unrelated signal correlates under 0.9; a file tagged the ordinary way fails the tag scanner (`test_encode_writes_no_tags`) | Decoded length equals the source length; delay 0.0 s (`test_mp3_header_carries_the_delay`) |
-| `phone_channel` | Filter gains: 50 Hz -30.68 dB, 120 Hz -6.02, 1 kHz -0.00, 7.2 kHz -6.02, 12 kHz -46.89 (`test_phone_channel_filters`) | The raw AAC decode is 1024 samples late and 1434 samples longer than the input | Lag 0 and equal length after compensation at 44.1, 16 and 20 kHz (`test_phone_channel_codec_round_trip`) |
+| `encode` | mp3 at 96 kbit/s and Vorbis at 80 kbit/s decode with correlation 0.9941 and 0.9909 against the source; `secs` equals `len(x) / sr` (`test_encode_mp3_and_vorbis`). The reported `kbit` is the bitrate the mp3's frame header states, for sixteen combinations of rate, channels and request: a stereo default is 64 kbit/s at 8 kHz, 160 at 16 kHz and 192 at 32 kHz. Vorbis encodes at its default at 8, 11.025, 12, 16 and 22.05 kHz, mono and stereo (`test_encode_reports_the_bitrate_the_file_holds`) | An unrelated signal correlates under 0.9; a file tagged the ordinary way fails the tag scanner (`test_encode_writes_no_tags`). An 8 kHz stereo mp3 asked for 192 kbit/s is under 0.4 of the size that figure states; Vorbis asked for 80 kbit/s mono at 8 kHz raises | Decoded length equals the source length; delay 0.0 s (`test_mp3_header_carries_the_delay`) |
+| `phone_channel` | Filter gains: 50 Hz -30.68 dB, 120 Hz -6.02, 1 kHz -0.00, 7.2 kHz -6.02, 12 kHz -46.89 (`test_phone_channel_filters`) | The raw AAC decode is 1024 samples late and 1434 samples longer than the input | Lag 0 and equal length after compensation at 44.1, 16 and 20 kHz (`test_phone_channel_codec_round_trip`); clips of 0 to 17 samples come back at their length, and from 16 samples up the filters are scipy's `sosfiltfilt` at its default padding, sample for sample (`test_phone_channel_filters`) |
 
 Register of `resample`: flat to 0.45 of the lower rate; the band from 0.90 to
 1.00 of the lower Nyquist is transition and is lost. Register of `warp`: flat
@@ -419,7 +445,8 @@ is the tool for a clean fixed ratio.
   level (measured: `test_tones_follow_the_k_curve`).
 - **Negative control**: without the gates, cases 3 and 4 read -24.16 and
   -25.13 (same test).
-- **Identity**: the reading follows a gain exactly (sweeps 18 and 20 dB apart
+- **Identity**: the reading follows a gain exactly while no block crosses
+  the absolute gate (sweeps 18 and 20 dB apart
   differ by those amounts within 1.8e-14 dB; measured:
   `e100_loudness_oracle`); an anti-phase stereo pair reads the same as the
   in-phase pair (measured: `test_channels`).
@@ -441,7 +468,11 @@ is the tool for a clean fixed ratio.
 - **The absolute gate**: a 997 Hz tone at -69 LUFS reads -69.0 and at -71 it
   is silence (`-inf`); 20 s at -65, 4 s at -45 and 2 s at -30 read -34.82,
   where a gate that dropped the -65 stretch would read -30 (measured:
-  `test_absolute_gate_is_at_minus_70`).
+  `test_absolute_gate_is_at_minus_70`). The gate is a fixed level, so the
+  reading is not linear in gain across it: a quiet take whose pauses lie
+  under -70 LUFS, turned up by 19.45 dB, reads 18.72 dB higher, because
+  its pauses now pass the gate and are averaged in (measured:
+  `test_normalize_follows_the_reading_across_the_gate`).
 
 ### `loud.momentary_max`
 
@@ -522,7 +553,17 @@ is the tool for a clean fixed ratio.
 - **Negative control**: with half of a clip silent, a plain mean falls
   3.010 dB where the gated `phone_line` reading moves 0.082 dB. A 90 Hz
   thump loses 28.25 dB against the `phone_knock` limit of -7; a 900 Hz knock
-  loses 0.48 dB.
+  loses 0.48 dB. A 1 kHz tone at 24 kHz read as if it were at 48 kHz moves
+  the `phone_line` reading by more than 0.5 dB.
+- **A clip cut tight**: `phone_knock` reads a clip the same with or without
+  silence after it, within 1e-6 dB: 20 ms of 100 Hz reads -35.89, 50 ms of
+  60 Hz -36.26, a 2 ms pulse -36.51 and one sample -46.91, each within
+  0.1 dB of the same Butterworth filter run in time with its ring. The
+  spectrum of the bare clip, where the filter's ring wraps round onto the
+  clip, differs from those by more than 1 dB (measured:
+  `test_phone_knock_profile`). A speech-like clip reads within 0.3 dB on
+  `phone_line` at 48, 44.1 and 24 kHz, and an empty clip reads `-inf`
+  (measured: `test_phone_line_profile`).
 - **The gate of `phone_line`**: a tenth of the mean of all blocks. One second
   at full level, one 12 dB down and two of silence read 2.85 dB under the
   loud second alone, against 2.74 for whole seconds in closed form
@@ -568,14 +609,36 @@ is the tool for a clean fixed ratio.
   clip runs out of rounds (measured:
   `test_limiter_settles_without_touching_the_quiet_part`). If six rounds
   ever leave an over, the remainder is taken off the whole clip, so the
-  ceiling holds at the price of the identity away from the overs (measured:
-  `test_limiter_last_resort_holds_the_ceiling`).
+  ceiling holds at the price of the identity away from the overs; that trim
+  aims 0.0001 dB under the ceiling like every round, and the result reads
+  -1.000087 dBTP (measured:
+  `test_limiter_last_resort_holds_the_ceiling`). The ceiling is a statement
+  about the float samples returned. Rounding to PCM moves each sample by up
+  to half a step (a whole one with dither) and the true peak with it: over
+  24 seeds of a speech-like signal levelled to -1 dBTP, a 16-bit file read
+  back at most 0.0003 dB over the ceiling and a 24-bit one 0.000001 dB
+  (unpinned; `test_peak_flag_allows_for_a_levelled_file` holds six seeds
+  under 0.001 dB).
 
 ### `loud.normalize`
 
 - **Known answer**: pink noise to -23 LUFS needs +1.067 dB and reads
   -23.0000 afterwards. With `peak_db=-3` the gain stops 2 dB sooner and the
-  true peak reads -3.0000.
+  true peak reads -3.0000. A gain held by the peak stops 1e-8 dB under the
+  ceiling, so that the result reads at or under it, not a rounding error
+  over: over eight seeds of noise the peak is within 1e-6 dB of the ceiling
+  and never above (measured:
+  `test_normalize_reaches_the_target_or_says_why`).
+- **Across the gate**: a quiet take at -42.45 LUFS over a room at -78 dBFS,
+  asked for -23, reads -23.73 after the plain gain of +19.45 dB, because
+  the room has crossed the -70 LUFS gate and more blocks are averaged.
+  `normalize` gives +20.18 dB and the result reads -23.00, with the true
+  peak well under the ceiling and `limited_by_peak` false, with or without
+  `limit`. The correction is monotone: more gain never takes a block out.
+  A target under the gate has no reading to reach: asked for -80, the
+  report states `achieved` as `-inf` and an infinite `shortfall`, and does
+  not blame the peak (measured:
+  `test_normalize_follows_the_reading_across_the_gate`).
 - **Negative control**: asked for -8 LUFS without the limiter, the result
   reads -11.359 with the true peak at -1.0000 and a reported shortfall of
   3.359.
@@ -638,6 +701,23 @@ is the tool for a clean fixed ratio.
   remove plateaus in the same way. A square wave reads one run per half
   cycle; that is a statement about the waveform, not about how it was made
   (measured: `test_clipped_runs_on_square_waves`).
+- **A slope is not a plateau**: where a channel's highest samples are the
+  successive samples of a ramp, their even spacing reads as a quantisation
+  step, three of them lie within two "steps" of the top and the jump beside
+  them is a fall. A run found within two steps whose samples all move the
+  same way, each by half a step or more, is therefore left out. Sawtooth
+  waves with a period of a whole number of samples (50 and 100 Hz at
+  44.1 kHz; in the 100 Hz one the search finds 100 such runs a second), a
+  hard onset
+  with an exponential decay and a ramp cut dead, in float64, 24 bits and
+  float32, all read 0 runs and raise no flag; the same sawtooth with its top
+  cut flat reads its 99 runs of 24 samples. The cost is on the shortest
+  dithered plateaus: three dithered samples of one level come out in strict
+  order 3 times in 128 and are then left out; longer runs lose
+  correspondingly less, and the 440 runs of the dithered tone above are all
+  kept. With `tol` given the rule is not applied: every run within `tol`
+  counts, the three samples under a sawtooth's top included (measured:
+  `test_clipped_runs_leave_a_slope_out`).
 
 ### `rulers.dc_offset`
 
@@ -692,7 +772,15 @@ is the tool for a clean fixed ratio.
   1.5 dB). A
   rumble under the floor is noise, not offset, and stays in the reading:
   17 Hz at -60 dBFS reads -62.2, where each block about its own mean would
-  read -69.4.
+  read -69.4. The pauses are found by ranking blocks about the median of
+  their means, which fails for a sound that swings one way only, by more
+  than it varies, and fills most of the blocks: rectified pulses
+  (`0.3 |sin|^4` at 150 Hz) in 70 % of a clip over a floor at -70 dBFS read
+  -19.23, the level of the pulses. All three conditions are needed: the
+  same pulses in 45 % of the clip read -70.17, and with their mean removed,
+  as a microphone delivers them, -70.05 at 70 %. `flags` says nothing in
+  that case, the reading being within 20 dB of the loudness (measured:
+  `test_noise_floor_register_one_sided_sound`).
 
 ### `rulers.bandwidth_hz`, `rulers.highpass_corner_hz`, `rulers.spur_hz`
 
@@ -761,7 +849,12 @@ is the tool for a clean fixed ratio.
   Each limit is held from both sides: a true peak of -0.9 dBTP, a band of
   11.9 kHz, a floor at -59 dBFS and an offset of 0.004 of either sign each
   raise their one warning, and -1.1, 12.1 kHz, -61 and 0.002 raise none
-  (measured: `test_flags_limits_sit_where_they_are_stated`). The floor
+  (measured: `test_flags_limits_sit_where_they_are_stated`). The peak
+  warning allows 0.01 dB: a file levelled to -1 dBTP by `loud.normalize`
+  or `loud.limit` and written as 16-bit or 24-bit PCM, dithered or not,
+  reads up to 0.0003 dB over on the way back in and raises no warning,
+  where a file 0.02 dB over does (measured:
+  `test_peak_flag_allows_for_a_levelled_file`). The floor
   warning needs a pause: steady noise at -20 dBFS, a tone with tremolo and a
   tight one-shot all read a "floor" above -60 and raise nothing, where a
   gated tone over a room at -50 dBFS is reported (measured:
@@ -1074,7 +1167,20 @@ Files
 - `guard_out` covers every work tree of the loam repository it runs from.
   Other repositories are not recognised. Where the copy in use is a
   submodule or a worktree of a bare repository, only its own tree is
-  guarded.
+  guarded. Its comparison of directories by device and inode is tested
+  with a tree reached under a second name, not on a volume that ignores
+  letter case; on such a volume `Render/` is refused although it is the
+  directory git ignores.
+- `read` tells a playlist from a sound file by the name ffmpeg gives the
+  container (`hls`, `concat`, `dash`, `imf`, `sdp`, `rtsp` and their
+  aliases). A container outside that list that refers to other files is
+  not recognised. ffmpeg has opened the first file a playlist names by the
+  time it reports the container; nothing of that file is returned.
+- `encode` moves an mp3 bitrate to the nearest the format states (the lower
+  of two equally near) and takes a Vorbis bitrate as libvorbis's target; the
+  span libvorbis accepts depends on rate and channel count and is not
+  tabulated here, so an explicit `kbit` outside it raises after ffmpeg has
+  been run.
 - `encode`'s `delay_s` describes ffmpeg's decoder. Encoded files name their
   encoder (see Privacy).
 - The ffmpeg read path returns float32 precision: exact for 16 and 24-bit
@@ -1126,7 +1232,13 @@ Loudness
   round; outputs read 0.0001 dB under the ceiling. Its two parameters are
   not interchangeable: the sliding minimum spans the look-ahead plus the
   hold, the moving average only the look-ahead. If its rounds do not settle
-  it trims the whole clip, which no control here needs.
+  it trims the whole clip, which no control here needs. The ceiling holds
+  on the float samples; a 16-bit file of them can read 0.0003 dB over (see
+  its register).
+- `normalize(mode="integrated")` corrects its gain for blocks that cross the
+  -70 LUFS gate, in at most six rounds and to within 0.05 dB. The reading it
+  lands on is the gated one: the pauses that came over the gate are part of
+  it. A target under -70 LUFS cannot be reached in that mode.
 - `normalize(limit=True)` does not reach a target far beyond the peak: pink
   noise asked for -8 LUFS under -1 dBTP ends 0.254 LU short, and the report
   says so. Its bounds (3 dB of make-up, 12 dB of limiting) are set on
@@ -1140,8 +1252,9 @@ Rulers
   steps and needs a swing of at least 126 steps. For samples that passed
   through a gain and float32 the step is estimated; a hard-clipped test tone
   whose period is a whole number of samples can then read too few runs or
-  none. Its calibration and its zero-false-positive checks use synthetic
-  sines and low-passed noise only.
+  none. A run of three dithered samples is left out about once in 43 as a
+  slope (see its entry). Its calibration and its zero-false-positive checks
+  use synthetic sines, sawtooth waves, decays and low-passed noise only.
 - `bandwidth_hz` and `highpass_corner_hz` read where content ends, not a
   filter's corner, and refer every reading to the single loudest
   third-octave: one narrow component as loud as the rest of the sound
@@ -1151,7 +1264,10 @@ Rulers
   synthetic tilted noise, and the -60 dBFS floor limit is a conventional
   value; neither has been checked against recorded speech.
 - `noise_floor_db` is an upper bound for a sound without pauses, and a
-  rumble under the floor reads a few decibels under its level. `flags` says
+  rumble under the floor reads a few decibels under its level. A sound that
+  swings one way only and fills most of the clip (a rectified or
+  DC-coupled signal, not a microphone's) is read in place of the pauses
+  (see its register). `flags` says
   nothing about a floor within 20 dB of the loudest 125 ms, so a take whose
   room really is that close to its speech is not warned about.
 - `dc_offset` counts content below about 2 / duration Hz as offset. The
@@ -1160,7 +1276,8 @@ Rulers
 - `card()["centroid_hz"]` is weighted by one Hann window over the whole
   clip.
 - The `lossy` warning comes from the container only.
-- The peak warning uses true peak (dBTP), not sample peak.
+- The peak warning uses true peak (dBTP), not sample peak, and allows
+  0.01 dB over the limit for the rounding of a PCM file.
 
 Shared code
 
@@ -1194,9 +1311,8 @@ Running the checks
     python3 experiments/e100_loudness_oracle.py
 
 The second line runs the same tests in a clean environment that holds
-numpy, scipy and pytest and nothing else. It is the form that needs no
-pyworld: nothing here imports Tier 1, so the line carries neither
-`--with 'setuptools<81'` nor `--with pyworld==0.3.5`. Each test file also
+numpy, scipy and pytest and nothing else: no module under `loam/mic/` and
+no test imports anything more. Each test file also
 runs as a script (`python3 tools/test_mic_loud.py`), prints the measured
 values it reports, and ends with a count of tests passed, skipped and
 failed. `dev_smoke.py` must not be piped: its exit status is the result.

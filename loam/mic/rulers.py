@@ -50,6 +50,7 @@ CLIP_SAME = 1e-9    # values this close (re the largest) are one level
 CLIP_DIVIDE = 256   # the smallest gap is at most this many steps
 CLIP_WHOLE = 0.1    # a gap this close to a whole multiple is on the lattice
 CLIP_COARSE = 1.0 / 128.0   # an 8-bit step: anything coarser is waveform
+CLIP_SLOPE = 0.5    # a run moving this many steps a sample is a slope
 
 # --- noise_floor_db()
 FLOOR_BLOCK_S = 0.02    # block length
@@ -66,6 +67,7 @@ SPUR_WIDE_OCT = 0.5     # ... and is narrower than this
 WARN_BAND_HZ = 12000.0  # occupied band ends under this
 WARN_FLOOR_DB = -60.0   # noise floor above this, dBFS
 WARN_PEAK_DB = -1.0     # true peak above this, dBTP
+WARN_PEAK_SLACK_DB = 0.01   # ... by more than a file's own rounding adds
 WARN_DC_DB = -50.0      # offset above this, dBFS
 FLOOR_NEAR_DB = 20.0    # a floor this close to the level is no pause
 DC_SIGMAS_DB = 12.0     # offset: this far over what noise alone reads
@@ -129,7 +131,13 @@ def _step(v: np.ndarray) -> float:
     CLIP_WHOLE of a whole multiple. Not simply the smallest gap: a
     tone whose period is a whole number of samples takes a few dozen
     values, none of them neighbours. Samples on no lattice have
-    unrelated gaps, fail for every m and read 0.0.
+    unrelated gaps, fail for every m and read 0.0, with one
+    exception: a top that is a slope. Where the highest values are
+    the successive samples of a ramp (a sawtooth whose period is a
+    whole number of samples, a decay that starts dead at its
+    largest sample), their gaps are even and the "step" read is the
+    slope per sample. Nothing in the values tells that from a coarse
+    lattice, so clipped_runs() tells it from the runs: see _slopes.
 
     Samples that have been through float32 need more care. A 24-bit
     take turned down and kept as float32 sits exactly on float32's
@@ -168,7 +176,9 @@ def _step(v: np.ndarray) -> float:
                  and np.array_equal(top, top.astype(np.float32))
                  and not np.array_equal(pcm, np.rint(pcm)))
     if doubt:
-        q = float(np.mean(gaps[gaps < least + 2.5 * grid]))
+        # at or under, so the smallest gap itself always counts: where
+        # the top value is zero float32's grid is too fine to add
+        q = float(np.mean(gaps[gaps <= least + 2.5 * grid]))
     return 0.0 if q > CLIP_COARSE else q
 
 
@@ -197,6 +207,31 @@ def _passes(q: float, tol) -> list:
         return [(0.0, 0.0)]
     return [((CLIP_STEPS + 0.5) * q, (CLIP_STEPS + 3.0) * q),
             (0.0, CLIP_EXACT * q)]
+
+
+def _slopes(v: np.ndarray, a: np.ndarray, length: np.ndarray,
+        q: float) -> np.ndarray:
+    """Which candidate runs are a slope and not a plateau: every
+    sample of the run differs from the one before it by CLIP_SLOPE
+    steps or more, all in the same direction.
+
+    The search within CLIP_STEPS steps of the top admits three
+    samples a step apart, which is what dither can make of a plateau
+    and also what a ramp one step per sample steep is, and _step
+    reads exactly that step from a ramp. A plateau is several
+    samples at ONE level: dither scatters them about it, up and
+    down, and a rounding error is far under half a step. A run that
+    only climbs or only falls is the waveform passing through. The
+    price: a dithered plateau of exactly three samples comes out in
+    strict order one time in 43 (the outer values of TPDF dither
+    have a probability of 1/8 each), and is then not counted; a
+    longer one cannot span the tolerance in order."""
+    d = np.diff(v)
+    out = np.zeros(len(a), dtype=bool)
+    for way in (d >= CLIP_SLOPE * q, d <= -CLIP_SLOPE * q):
+        c = np.concatenate(([0], np.cumsum(way)))
+        out |= c[a + length - 1] - c[a] == length - 1
+    return out & (length > 1)
 
 
 def _plateaus(v: np.ndarray, min_run: int, tol: float, depth: float):
@@ -260,6 +295,11 @@ def clipped_runs(x, sr: int, min_run: int = 3, tol=None) -> np.ndarray:
       a lattice is searched twice (_passes): for runs within two
       steps of the top, where d is five steps, and for runs of
       exactly equal samples, where d is two.
+    - A slope. Three samples of a ramp one step per sample steep lie
+      within two steps of its top, and the jump a sawtooth or a hard
+      onset has beside them is a fall. They are not at one level: a
+      run found within two steps whose samples only climb or only
+      fall, half a step or more each time, is left out (_slopes).
 
     CLIP_FALL, the fall a run must show, is 63 d. Measured on
     UNCLIPPED signals (sines from 20 Hz to 3 kHz and noise low-passed
@@ -320,7 +360,9 @@ def clipped_runs(x, sr: int, min_run: int = 3, tol=None) -> np.ndarray:
       test tone whose period is a whole number of samples, clipped
       hard and kept that way, has too few values to estimate from
       and can read half its runs, or under -12 dBFS none.
-    - A level of digital zero is silence, not a plateau."""
+    - A level of digital zero is silence, not a plateau.
+    - With tol given, every run within tol counts, slopes included:
+      a ramp cut dead then reads a run at its top."""
     _rate(sr)
     planes = _planes(x)
     if min_run < 1:
@@ -333,9 +375,12 @@ def clipped_runs(x, sr: int, min_run: int = 3, tol=None) -> np.ndarray:
         # the two extremes apart: a square's tops and bottoms touch
         for v in (planes[:, c], -planes[:, c]):
             mark = np.zeros(n + 1, dtype=np.int64)
-            for t, depth in _passes(_step(v), tol):
+            q = _step(v)
+            for t, depth in _passes(q, tol):
                 a, length, fall = _plateaus(v, int(min_run), t, depth)
                 keep = fall > CLIP_FALL
+                if tol is None and t > 0.0:
+                    keep &= ~_slopes(v, a, length, q)
                 np.add.at(mark, a[keep], 1)
                 np.add.at(mark, a[keep] + length[keep], -1)
             a, b = _runs(np.cumsum(mark[:-1]) > 0)
@@ -416,6 +461,19 @@ def noise_floor_db(x, sr: int, block_s: float = FLOOR_BLOCK_S,
     under the floor is not constant and stays in the reading: 17 Hz
     at -60 dBFS under bursts of tone reads -62.2 (each block about
     its own mean would read -69.4).
+
+    That first ranking has a limit. A sound that swings one way only,
+    by more than it varies about its own mean, and fills MOST of the
+    blocks makes the median of the block means its own mean; the
+    pauses then rank as the loud blocks and the reading is the
+    sound's level. Rectified pulses (0.3 |sin|^4 at 150 Hz) in 70 %
+    of a clip over a floor at -70 dBFS read -19.2. All three
+    conditions are needed: the same pulses in 45 % of the clip read
+    -70.1, and with their mean removed, as a microphone or any
+    AC-coupled input delivers them, -70.1 at 70 %. It is a synthetic
+    or DC-coupled signal's case (an envelope, a control signal, a
+    rectified wave), and such a reading lands within FLOOR_NEAR_DB of
+    the loudness, where flags() already reads "no pause found".
 
     In a sound WITHOUT pauses (a held tone, a music bed, a one-shot
     cut tight) the quietest blocks are still the sound, and the
@@ -809,7 +867,12 @@ def flags(c: dict, lossy: bool = False) -> list:
 
       flat tops   any clipped run: the crests are gone for good
       peak        true peak above -1 dBTP: no room for a codec's
-                  overshoot (the ceiling loud.limit holds to)
+                  overshoot (the ceiling loud.limit holds to). By
+                  more than 0.01 dB (WARN_PEAK_SLACK_DB): a file
+                  levelled to that ceiling and written as PCM has
+                  its true peak moved by the rounding, a few
+                  ten-thousandths of a decibel at 16 bits, and is
+                  not a take with no headroom
       band        occupied band ends under 12 kHz: between a chain
                   at 24 kHz (reads 11.31 kHz) and one at 32 kHz
                   (15.08 kHz)
@@ -844,7 +907,7 @@ def flags(c: dict, lossy: bool = False) -> list:
     if c["clipped_runs"]:
         out.append(f"flat tops: {c['clipped_runs']} clipped runs "
                 f"({c['clipped_samples']} samples)")
-    if c["true_peak_db"] > WARN_PEAK_DB:
+    if c["true_peak_db"] > WARN_PEAK_DB + WARN_PEAK_SLACK_DB:
         out.append(f"peak: true peak {c['true_peak_db']:+.2f} dBTP is "
                 f"above {WARN_PEAK_DB:g}")
     if c["bandwidth_hz"] < WARN_BAND_HZ:
