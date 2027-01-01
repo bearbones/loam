@@ -83,7 +83,7 @@ def wind(loop_s: float, base_hz: float = 400.0, howl: float = 0.5,
         fc = base_hz * 2.0 ** (wander * 1.2 + po * 0.2)
         # warm the resonator on the loop's own tail — the walks
         # close their loops but a cold filter state still seams
-        warm = SR // 2
+        warm = min(SR // 2, n)
         nzw = np.concatenate([nz[-warm:], nz])
         fcw = np.concatenate([fc[-warm:], fc])
         y = np.zeros(n + warm)
@@ -374,7 +374,9 @@ def caustics(dur_s: float, ripple_hz: float = 1.25,
             out[i0:i0 + k] += ch
         elif wrap:
             out[i0:] += ch[:n - i0]
-            out[:k - (n - i0)] += ch[n - i0:]
+            # a long tail can lap a short loop more than once
+            for j in range(n - i0, k, n):
+                out[:min(n, k - j)] += ch[j:j + n]
         else:
             out[i0:] += ch[:n - i0]
     return out
@@ -395,7 +397,7 @@ def cicada(dur_s: float, f_c: float = 5600.0, rate: float = 88.0,
     rng = np.random.default_rng(seed)
     train = np.zeros(n)
     t = float(rng.uniform(0.0, 1.0 / rate))
-    while t < dur_s:
+    while int(t * SR) < n:
         train[int(t * SR)] += 1.0 + 0.35 * rng.standard_normal()
         dt = (1.0 / rate) * (1.0 + jitter * rng.standard_normal())
         t += max(dt, 0.3 / rate)

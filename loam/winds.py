@@ -73,10 +73,11 @@ def flute(f0: float, dur: float, amp: float = 1.0,
     f_want = f0 * mode_mult
 
     env = np.ones(n)
-    a = max(int(attack_s * SR), 1)
+    a = min(max(int(attack_s * SR), 1), n)
     env[:a] = np.linspace(0, 1, a) ** 1.5
     r = min(int(release_s * SR), n - 1)
-    env[-r:] *= np.linspace(1, 0, r) ** 1.2
+    if r > 0:
+        env[-r:] *= np.linspace(1, 0, r) ** 1.2
     vib = 1.0 + vib_amt * np.sin(2 * np.pi * vib_hz * tt) \
         * np.clip((tt - 0.25) / 0.4, 0, 1)
     c = damp
@@ -202,10 +203,11 @@ def reedpipe(f0: float, dur: float, amp: float = 1.0,
     n = int(dur * SR)
     tt = np.arange(n) / SR
     env = np.ones(n)
-    a = max(int(attack_s * SR), 1)
+    a = min(max(int(attack_s * SR), 1), n)
     env[:a] = np.linspace(0, 1, a) ** 1.5
     r = min(int(release_s * SR), n - 1)
-    env[-r:] *= np.linspace(1, 0, r) ** 1.2
+    if r > 0:
+        env[-r:] *= np.linspace(1, 0, r) ** 1.2
     vib = 1.0 + vib_amt * np.sin(2 * np.pi * vib_hz * tt) \
         * np.clip((tt - 0.25) / 0.4, 0, 1)
     c = damp
