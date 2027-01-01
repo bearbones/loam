@@ -287,6 +287,10 @@ def shakuhachi(f0: float, dur: float, amp: float = 1.0,
                 np.median(seg) / f0), -80.0, 80.0)))
         kc.append(c)
         c += 0.25
+    if not kc:                    # too short for a knot: one offset
+        kc.append(0.0)
+        kv.append(float(np.clip(1200.0 * np.log2(
+                np.median(inst_b) / f0), -80.0, 80.0)))
     n = int(dur * SR)
     t = np.arange(n) / SR
     drift = np.interp(t, kc, kv)
@@ -331,9 +335,9 @@ def shakuhachi(f0: float, dur: float, amp: float = 1.0,
                 fs=SR, output="sos"), rngk.standard_normal(n))
         kh = kh / (np.abs(kh).max() + 1e-12)
         out = out + kh * (0.10 * komibuki * ref) * kg * pul ** 2
-    na = int(0.06 * SR)
+    na = min(int(0.06 * SR), n)
     out[:na] *= np.linspace(0.0, 1.0, na) ** 1.5
-    r = int(0.03 * SR)
+    r = min(int(0.03 * SR), n)
     out[-r:] *= np.linspace(1.0, 0.0, r)
     return out / (np.abs(out).max() + 1e-12) * (0.9 * amp)
 
@@ -382,9 +386,9 @@ def hichiriki(f0: float, dur: float, amp: float = 1.0,
     sos_fm = butter(2, [900.0, 1900.0], btype="bandpass", fs=SR,
             output="sos")
     out = out + 1.6 * sosfilt(sos_fm, out)
-    na = int(0.04 * SR)
+    na = min(int(0.04 * SR), n)
     out[:na] *= np.linspace(0.0, 1.0, na) ** 1.5
-    r = int(0.05 * SR)
+    r = min(int(0.05 * SR), n)
     out[-r:] *= np.linspace(1.0, 0.0, r)
     return out / (np.abs(out).max() + 1e-12) * (0.9 * amp)
 
@@ -495,10 +499,12 @@ def ryuteki(f0: float, dur: float, amp: float = 1.0,
         # constant self-correction, e82's stance without the
         # knots: the bore is stable, only the residual offset
         # needs folding back
-        c = float(np.clip(1200.0 * np.log2(np.median(
-                _if_track(v, f_want)[int(0.4 * SR):
-                                     int((dur - 0.25) * SR)])
-                / f_want), -45.0, 45.0))
+        tr = _if_track(v, f_want)
+        seg = tr[int(0.4 * SR):int((dur - 0.25) * SR)]
+        if len(seg) == 0:         # no settled part: take the middle
+            seg = tr[len(tr) // 4:3 * len(tr) // 4]
+        c = float(np.clip(1200.0 * np.log2(np.median(seg) / f_want),
+                -45.0, 45.0))
         ii = np.arange(n) * 2.0 ** (-c / 1200.0)
         return np.interp(ii, np.arange(len(v), dtype=float), v)
 
@@ -524,7 +530,7 @@ def ryuteki(f0: float, dur: float, amp: float = 1.0,
         out = np.interp(idx, np.arange(n, dtype=float), out)
         for tg in graces:
             out *= 1.0 - 0.6 * np.exp(-((t - tg) / 0.020) ** 2)
-    r = int(0.03 * SR)
+    r = min(int(0.03 * SR), n)
     out[-r:] *= np.linspace(1.0, 0.0, r)
     return out / (np.abs(out).max() + 1e-12) * (0.9 * amp)
 
