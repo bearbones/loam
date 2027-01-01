@@ -1,8 +1,10 @@
 """Mechanism contracts on small inputs, independent of baked performances."""
 
+from types import SimpleNamespace
+
 import numpy as np
 
-from formlab import clearance, joints, kinematics, pawl, stroke
+from formlab import bake, clearance, joints, kinematics, pawl, stroke
 
 
 def test_link_basis_is_a_rotation():
@@ -47,3 +49,17 @@ def test_section_dimensions_do_not_depend_on_the_first_ring():
     shifted = joints.section_field(np.roll(path, 1, axis=0), controls)
     # Unit edges give exact half-intervals. Allow roundoff in the width and depth blends.
     np.testing.assert_allclose(shifted, np.roll(original, 1, axis=1), rtol=8*np.finfo(float).eps)
+
+
+def test_bake_keeps_the_hit_when_merging_a_nearby_knot():
+    knot = stroke.Knot(t=1, kind="smooth")
+    hit = knot.t + bake.MERGE_S / 2
+    rig = SimpleNamespace(
+        score={"total_s": 2}, plans=["arm"],
+        schedule=lambda _: [{"event": {"t": hit, "strings": ["s"]}}],
+        stroke=lambda _: SimpleNamespace(ride_times=list),
+        declared=lambda _: SimpleNamespace(knots=[knot], segments=[]),
+    )
+    times = bake.sample_times(rig, hz=24)
+    # The grid point, knot and hit merge to one row at the exact scored time.
+    assert times[abs(times - hit) < bake.MERGE_S].tolist() == [hit]
