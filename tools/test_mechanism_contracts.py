@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from formlab import clearance, kinematics, stroke
+from formlab import clearance, kinematics, pawl, stroke
 
 
 def test_link_basis_is_a_rotation():
@@ -29,3 +29,12 @@ def test_mallet_contact_belongs_to_the_rebound():
     path = stroke.plan(arm)
     # The mallet travels down into contact and up from the same instant.
     assert path.v(hit.t, side=-1)[1] < 0 < path.v(hit.t)[1]
+
+
+def test_pawl_ride_is_per_pose():
+    # Under the same tooth gap, only the dropping roller rises into the gap.
+    roots = np.zeros((2, 3))
+    roots[:, 0] = pawl.PITCH / 2
+    start, end, _ = pawl.capsules(roots, ride=[0, 1])["pawl_roller"]
+    dropping_y, riding_y = (start[:, 1] + end[:, 1]) / 2
+    assert dropping_y > riding_y
