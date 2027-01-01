@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from formlab import clearance, kinematics
+from formlab import clearance, kinematics, stroke
 
 
 def test_link_basis_is_a_rotation():
@@ -21,3 +21,11 @@ def test_clearance_reports_a_transient_collision():
     gap, pose = clearance.pairwise_clearance(caps)["fixed", "moving"]
     assert gap < 0
     assert pose == 1
+
+
+def test_mallet_contact_belongs_to_the_rebound():
+    hit = stroke.HitIn(t=1, point=(0, 0, 0), a=.5, go=0)
+    arm = stroke.ArmIn([hit], home=hit.point, hover=.22, sigma=1)
+    path = stroke.plan(arm)
+    # The mallet travels down into contact and up from the same instant.
+    assert path.v(hit.t, side=-1)[1] < 0 < path.v(hit.t)[1]
