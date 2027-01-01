@@ -259,14 +259,25 @@ def segment_distance(p1, q1, p2, q2):
     d1 = q1-p1; d2 = q2-p2; r = p1-p2
     a = np.einsum('...i,...i', d1, d1); e = np.einsum('...i,...i', d2, d2); f = np.einsum('...i,...i', d2, r)
     c = np.einsum('...i,...i', d1, r); b = np.einsum('...i,...i', d1, d2)
-    denom = a*e-b*b
-    s = np.where(denom > 1e-14, np.clip((b*f-c*e)/np.where(denom > 1e-14, denom, 1), 0, 1), 0.0)
-    t = (b*s+f)/np.where(e > 1e-14, e, 1)
-    s = np.where(t < 0, np.clip(-c/np.where(a > 1e-14, a, 1), 0, 1), s)
-    s = np.where(t > 1, np.clip((b-c)/np.where(a > 1e-14, a, 1), 0, 1), s)
-    t = np.clip(t, 0, 1)
-    c1 = p1+d1*s[..., None]; c2 = p2+d2*t[..., None]
-    return np.linalg.norm(c1-c2, axis=-1)
+    # Compute |d1 × d2|² directly because a*e - b*b loses the angle
+    # between nearly parallel segments. The numerator is (d2 × r) · (d1 × d2).
+    x, y, z = d1[..., 0], d1[..., 1], d1[..., 2]
+    u, v, w = d2[..., 0], d2[..., 1], d2[..., 2]
+    rx, ry, rz = r[..., 0], r[..., 1], r[..., 2]
+    nx, ny, nz = y*w-z*v, z*u-x*w, x*v-y*u
+    denom = nx*nx+ny*ny+nz*nz
+    numer = (v*rz-w*ry)*nx+(w*rx-u*rz)*ny+(u*ry-v*rx)*nz
+    # Parallel or point segments start at s = 0. Project onto the second
+    # segment, then back onto the first to account for clamped endpoints.
+    s = np.clip(numer/np.where(denom > 0, denom, 1), 0, 1)
+    t = np.clip((b*s+f)/np.where(e > 0, e, 1), 0, 1)
+    # A spherical capsule (p2 == q2) has t == 0 and needs this projection too.
+    s = np.clip((b*t-c)/np.where(a > 0, a, 1), 0, 1)
+    # Keep the distance component-wise to avoid two full arrays of 3D points.
+    dx = rx+x*s-u*t
+    dy = ry+y*s-v*t
+    dz = rz+z*s-w*t
+    return np.sqrt(dx*dx+dy*dy+dz*dz)
 
 def link_basis(a, b, pin_axis=(1, 0, 0)):
     """Orthonormal (x, y, z) per pose: y along the link, x the pin axis
