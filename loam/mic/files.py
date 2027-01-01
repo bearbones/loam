@@ -488,12 +488,15 @@ def _scrub(raw: bytes, hide) -> str:
 def _run(cmd, ok=(0,), hide=()):
     """Run a binary. On failure the last of its stderr is raised, with
     the paths in `hide` scrubbed BEFORE the text is cut to length (a
-    path cut in half can no longer be recognised)."""
+    path cut in half can no longer be recognised); `err.stderr` holds
+    the whole scrubbed text for callers that match an earlier line."""
     r = subprocess.run(cmd, capture_output=True, check=False, env=_env())
     if r.returncode not in ok:
         text = _scrub(r.stderr, hide)
-        raise RuntimeError(
+        err = RuntimeError(
                 f"{Path(cmd[0]).name} failed: {text.strip()[-400:]}")
+        err.stderr = text
+        raise err
     return r
 
 
@@ -1149,7 +1152,8 @@ def encode(path_out, x, sr: int, codec: str = "mp3", kbit=None,
         try:
             _ffmpeg_encode(src, out, ("-b:a", f"{kbit}k", *args))
         except RuntimeError as e:
-            if codec == "vorbis" and "encoder setup failed" in str(e):
+            full = getattr(e, "stderr", str(e))
+            if codec == "vorbis" and "encoder setup failed" in full:
                 raise ValueError(
                         f"libvorbis does not take {kbit} kbit/s for {ch} "
                         f"channel(s) at {rate} Hz; pass another kbit "

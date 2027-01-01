@@ -1555,6 +1555,48 @@ def test_encode_reports_the_bitrate_the_file_holds():
         assert not (Path(d) / "bad.ogg").exists(), "a refused encode wrote"
 
 
+def test_encode_matches_full_ffmpeg_stderr():
+    """ffmpeg 7 prints 'encoder setup failed' on its first line and more
+    than 400 characters of stream-thread teardown after it. encode()
+    reads the whole scrubbed stderr while _run() still keeps only the
+    400-character tail in the displayed RuntimeError message."""
+    x = _tone(440.0, 8000, 0.2)
+    tail = b"[aost#0:0/libvorbis] Task finished with error code: -22\n" * 12
+    assert len(tail) > 500
+    real_need, real_run = files.need, files.subprocess.run
+    state = {"err": b"[libvorbis @ 0x1] encoder setup failed\n" + tail}
+
+    def fake_run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, b"", state["err"])
+
+    files.need = lambda tool="ffmpeg", encoder=None: "/usr/bin/ffmpeg"
+    files.subprocess.run = fake_run
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                files.encode(Path(d) / "bad.ogg", x, 8000,
+                        codec="vorbis", kbit=80)
+            except ValueError as e:
+                assert "libvorbis does not take 80 kbit/s" in str(e), f"{e}"
+            else:
+                raise AssertionError("vorbis setup failure was not caught")
+            # negative control: an unrelated failure keeps the 400-char
+            # tail in the shown message and omits the early line
+            state["err"] = b"EARLY_LINE_BEFORE_TAIL\n" + tail
+            try:
+                files.encode(Path(d) / "bad.ogg", x, 8000,
+                        codec="vorbis", kbit=40)
+            except RuntimeError as e:
+                msg = str(e)
+                assert "EARLY_LINE_BEFORE_TAIL" not in msg, msg
+                assert len(msg) <= len("ffmpeg failed: ") + 400, len(msg)
+            else:
+                raise AssertionError("unexpected success on failed encode")
+    finally:
+        files.need = real_need
+        files.subprocess.run = real_run
+
+
 def test_encode_writes_no_tags():
     exe = _ffmpeg("libmp3lame", "libvorbis")
     x = _tone_noise(44100)
