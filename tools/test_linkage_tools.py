@@ -453,6 +453,15 @@ for asset in ('clockwork', 'clockwork_expanded'):
     if not (assets/f'{asset}.glb').exists(): continue
     layout = json.loads((assets/f'{asset}.json').read_text())
     for aid, cfg in layout['arms'].items():
+        # a pillar player reads the score directly without linkage or leadscrew bodies (formlab.kinematics.arm_rows)
+        if cfg.get('pillar_player'):
+            try: V = glb_vertices(assets/f'{asset}.glb', f'form_{aid}_screw')
+            except Exception: V = None
+            try: gear = glb_vertices(assets/f'{asset}.glb', aid+'__gear')
+            except Exception: gear = None
+            check(V is None and gear is None,
+                  f'{asset} {aid}: pillar_player arm carries no leadscrew (form_{aid}_screw) and no pinion')
+            continue
         # a servo arm is built without a pinion; its leadscrew shaft is its own form
         if drive_kind(cfg) == 'screw':
             try: V = glb_vertices(assets/f'{asset}.glb', f'form_{aid}_screw')
