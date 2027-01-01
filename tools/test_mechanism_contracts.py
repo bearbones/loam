@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from formlab import clearance, kinematics, pawl, stroke
+from formlab import clearance, joints, kinematics, pawl, stroke
 
 
 def test_link_basis_is_a_rotation():
@@ -38,3 +38,12 @@ def test_pawl_ride_is_per_pose():
     start, end, _ = pawl.capsules(roots, ride=[0, 1])["pawl_roller"]
     dropping_y, riding_y = (start[:, 1] + end[:, 1]) / 2
     assert dropping_y > riding_y
+
+
+def test_section_dimensions_do_not_depend_on_the_first_ring():
+    path = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]])
+    controls = [(path[0], .1, .2), (path[2], .2, .1)]
+    original = joints.section_field(path, controls)
+    shifted = joints.section_field(np.roll(path, 1, axis=0), controls)
+    # Unit edges give exact half-intervals. Allow roundoff in the width and depth blends.
+    np.testing.assert_allclose(shifted, np.roll(original, 1, axis=1), rtol=8*np.finfo(float).eps)
